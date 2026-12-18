@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!-- doc-chrome:head -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Copy a site that needs a login or a CAPTCHA: export the cookies of your browser, and give HTTrack the same User-Agent.">
+<link rel="stylesheet" href="doc.css">
+<script src="doc.js" defer></script>
+<!-- /doc-chrome:head -->
+<title>Mirror a site behind a login or a CAPTCHA</title>
+</head>
+<body>
+
+<!-- doc-chrome:top -->
+<!-- doc-chrome:masthead -->
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="masthead">
+	<img src="images/wordmark.svg" width="400" height="36" alt="HTTrack Website Copier">
+	<div class="tagline">Free software offline browser</div>
+</header>
+<!-- /doc-chrome:masthead -->
+
+<div class="wrap">
+
+<nav class="toc" aria-label="Documentation">
+	<h2>On this page</h2>
+	<ul>
+		<li><a href="#when">When to use this method</a></li>
+		<li><a href="#win-login">WinHTTrack: log in with the built-in browser</a></li>
+		<li><a href="#webhttrack">WebHTTrack: paste the request of your browser</a></li>
+		<li><a href="#android">Android: log in inside the app</a></li>
+		<li><a href="#after">What HTTrack keeps, and what to do next</a></li>
+		<li><a href="#manual">Without the button: export the cookies by hand</a></li>
+		<li><a href="#limits">Limits</a></li>
+	</ul>
+	<h2>Start here</h2>
+	<ul>
+		<li><a href="guide.html">Interface guide</a></li>
+		<li><a href="faq.html">FAQ and troubleshooting</a></li>
+		<li><a href="login.html" aria-current="page" class="here">Sites behind a login</a></li>
+		<li><a href="abuse.html">Using HTTrack responsibly</a></li>
+	</ul>
+	<h2>Command line</h2>
+	<ul>
+		<li><a href="cmdguide.html">Command-line guide</a></li>
+		<li><a href="httrack.man.html">Option reference</a></li>
+		<li><a href="filters.html">Filter syntax</a></li>
+	</ul>
+	<h2>Developers</h2>
+	<ul>
+		<li><a href="dev.html">Programming</a></li>
+		<li><a href="library.html">libhttrack API</a></li>
+		<li><a href="plug.html">Callbacks</a></li>
+		<li><a href="scripting.html">Scripting</a></li>
+		<li><a href="cache.html">Cache format</a></li>
+		<li><a href="changes.html">Change report format</a></li>
+	</ul>
+	<h2>More</h2>
+	<ul>
+		<li><a href="fcguide.html">Users Guide (3.10)</a></li>
+		<li><a href="contact.html">Contact and credits</a></li>
+		<li><a href="index.html">All documentation</a></li>
+	</ul>
+</nav>
+
+<main id="main">
+<!-- /doc-chrome:top -->
+
+<h1>Mirror a site behind a login or a CAPTCHA</h1>
+
+<p class="lede">Some sites show their pages only after you log in, or only after you pass a
+check such as a CAPTCHA. HTTrack cannot fill in a login form and cannot solve a CAPTCHA.
+But it can use the session of a browser where you already logged in, so the site accepts
+HTTrack as that browser. Since version 3.51, WinHTTrack, WebHTTrack and the
+Android app each have a button that does this in a few clicks.</p>
+
+<h2 id="when">When to use this method</h2>
+
+<p>Use it when one of these is true:</p>
+<ul>
+<li>The site has a login form, a single sign-on page (SSO), or a second step such as a
+code from your phone (2FA).</li>
+<li>The site shows a CAPTCHA, or a "checking your browser" page, before the content.</li>
+<li>The mirror contains the login page instead of the pages that you see in your
+browser.</li>
+<li>HTTrack gets "403 Forbidden", or a redirect to the login page, for pages that open
+in your browser.</li>
+<li>HTTrack stops with "MIRROR ERROR", and says that the mirror is empty, but the site
+opens in your browser.</li>
+</ul>
+
+<p>Some sites ask for a user name and a password in a small browser window (HTTP Basic
+authentication). For these sites, you do not need this method. Put the user name and
+the password in the address, for example <code>https://user:password@example.com/</code>.
+See the <a href="faq.html#QM6">FAQ</a>.</p>
+
+<h2 id="win-login">WinHTTrack: log in with the built-in browser</h2>
+
+<ol>
+<li>Start a new project. On the page with the address box, type the address of the
+site.</li>
+<li>Click "Log in with a browser...", under the address box. A browser window opens on
+this address.</li>
+<li>Log in to the site as usual. If there is a CAPTCHA, solve it. Then go to the first
+page that you want to copy, and click "Done".</li>
+<li>WinHTTrack tells you how many cookies it collected. The address box now shows the
+page where the browser stopped. WinHTTrack saves the login with the project when you
+finish the wizard.</li>
+</ol>
+
+<p>If the browser stops on another site than the one you started from, WinHTTrack warns
+you. Check the address before you go on.</p>
+
+<p>The button needs the Microsoft Edge WebView2 Runtime, which Windows 10 and 11 already
+have. It does not work on Windows 7. When the button is greyed out, its tooltip tells
+you why.</p>
+
+<h2 id="webhttrack">WebHTTrack: paste the request of your browser</h2>
+
+<p>WebHTTrack runs in your browser, so it can take the login from that browser.</p>
+<ol>
+<li>Log in to the site in another tab of the same browser.</li>
+<li>Press F12 to open the developer tools, and open the "Network" tab. Reload the
+page.</li>
+<li>Right-click the first request in the list (the page itself), and choose "Copy as
+cURL (bash)". Firefox calls it "Copy as cURL", or "Copy as cURL (POSIX)" on
+Windows.</li>
+<li>In WebHTTrack, on the page where you type the addresses, click "Log in with a
+browser...". Paste the text and click "Go". Check the number of cookies, then click
+"OK".</li>
+</ol>
+
+<p>A cookies.txt file works too: type the site address first in the address box, then
+paste the content of the file.</p>
+
+<h2 id="android">Android: log in inside the app</h2>
+
+<ol>
+<li>Start a new project. Give it a name, and type the address of the site. The address
+must start with <code>https://</code>.</li>
+<li>Tap "Log in with a browser", under the address field.</li>
+<li>Log in to the site as usual, then tap "Use this login". Google accounts do not work
+in this window.</li>
+</ol>
+
+<p>The app confirms how many cookies it saved. It also sets 2 connections and skips logout
+links, so that your login lasts.</p>
+
+<p>The app keeps the login in its private storage, so you never see a file. To delete
+it, tap "Forget the saved login" in the menu of the login window, or delete the project. "Forget the saved login" also
+signs you out of all the sites in the browser of the app.</p>
+
+<h2 id="after">What HTTrack keeps, and what to do next</h2>
+
+<p>WinHTTrack and WebHTTrack save the login in the project folder, in a file named after
+the site, for example <code>example.com.hts</code>. It holds the cookies and the
+User-Agent of the browser. They also add <code>#httrack-bundle=example.com</code> to the
+address, so the mirror uses this login. HTTrack sends the login only to this site and its
+subdomains.</p>
+
+<p>Then start the mirror. In WinHTTrack and WebHTTrack, two settings protect your
+session:</p>
+<ul>
+<li>In "Set options", on the "Flow Control" tab, set "N# connections" to 2. Many fast
+requests from one logged-in user look like abuse, and the site can then end your
+session.</li>
+<li>On the "Scan Rules" tab, add <code>-*logout*</code>, <code>-*signout*</code> and
+<code>-*sign-out*</code>. A visit to the logout link ends your session.</li>
+</ul>
+
+<div class="note">
+<p><b>Treat the <code>.hts</code> file like a password.</b> A person who has it can use
+your login. Do not share it, and delete it when the copy is done. Also remove
+<code>#httrack-bundle=...</code> from the project address, because HTTrack stops when
+this file is missing.</p>
+</div>
+
+<h2 id="manual">Without the button: export the cookies by hand</h2>
+
+<p>Use these steps with an older version of HTTrack, or when the button cannot log
+in.</p>
+
+<h3 id="export">Step 1: export the cookies</h3>
+
+<ol>
+<li>Log in to the site with your usual browser. If there is a CAPTCHA, solve it. Then
+open a page that you want to copy, to make sure that you are logged in.</li>
+<li>Save the cookies of this site to a cookies file named <code>cookies.txt</code>, in
+the Netscape format. Use a browser extension:
+<ul>
+<li><b>Chrome, Edge or Brave:</b> install the extension "Get cookies.txt LOCALLY". It is
+open source. It writes the file on your computer and sends nothing to other
+computers. Open the site, click the extension, and export only the cookies of this
+site.</li>
+<li><b>Firefox:</b> install the extension "cookies.txt" or "Get cookies.txt LOCALLY".
+Export the cookies of the site in the same way.</li>
+</ul></li>
+</ol>
+
+<div class="note">
+<p><b>Be careful with cookie extensions.</b> An extension that reads your cookies can
+access all your accounts. An older extension with a similar name, "Get cookies.txt"
+(without "LOCALLY"), sent the data of its users to a remote server. It was removed from
+the Chrome Web Store in 2023. Do not install it.</p>
+<p><b>A cookies file is as good as your password.</b> A person who has the file can use
+your session. Do not share it, and delete it when the copy is done. Also delete
+<code>cookies.txt.bak</code>, which HTTrack writes next to it. If HTTrack was stopped early,
+also delete files like <code>cookies.txt.1234.tmp</code> and
+<code>cookies.txt.bak.1234.tmp</code>.</p>
+</div>
+
+<p>Most session cookies are marked "HttpOnly" (not readable by scripts). In a cookies
+file, some tools (curl, yt-dlp) start the lines of these cookies with <code>#HttpOnly_</code>. HTTrack versions
+newer than 3.50.5 read these lines. Older versions treat them as comments and ignore
+them, so the login does not work. With an older version, remove <code>#HttpOnly_</code>
+from the start of these lines.</p>
+
+<h3 id="user-agent">Step 2: find the User-Agent of your browser</h3>
+
+<p>The User-Agent is the text that tells the site which browser it talks to. Some sites
+accept a cookie only from the browser that received it. Use the same browser that you
+logged in with:</p>
+<ul>
+<li><b>Firefox:</b> type <code>about:support</code> in the address bar. Copy the
+"User Agent" line in the "Application Basics" section.</li>
+<li><b>Chrome or Edge:</b> type <code>chrome://version</code> (or
+<code>edge://version</code>) in the address bar. Copy the "User agent" line.</li>
+<li><b>All browsers:</b> press F12 to open the developer tools, and open the
+"Console" tab. Type <code>navigator.userAgent</code> and press Enter.</li>
+</ul>
+
+<p>Copy the full text, with no change. It starts with <code>Mozilla/5.0</code>.</p>
+
+<h3 id="winhttrack">Step 3: run WinHTTrack or WebHTTrack</h3>
+
+<p>Start a new project and type the site address. Then click "Set options":</p>
+<ul>
+<li>On the "Spider" tab, type the path of the cookies file in "Load cookies from file".
+Keep "Accept cookies" selected.</li>
+<li>On the "Browser ID" tab, paste the User-Agent in "Identity".</li>
+<li>On the "Flow Control" tab, set "N# connections" to 2.</li>
+<li>On the "Scan Rules" tab, add <code>-*logout*</code>, <code>-*signout*</code> and
+<code>-*sign-out*</code>.</li>
+</ul>
+
+<h3 id="cmdline">Or: run httrack on the command line</h3>
+
+<p>Instead of the interface, you can use the command line. Give the cookies file with <code>--cookies-file</code> (<code>-%K</code>) and the
+User-Agent with <code>--user-agent</code> (<code>-F</code>):</p>
+
+<pre>httrack https://example.com/members/ -O mysite --cookies-file cookies.txt --user-agent "PASTE-YOUR-USER-AGENT" --sockets=2 "-*logout*" "-*signout*" "-*sign-out*"</pre>
+
+<ul>
+<li><code>--sockets=2</code> (<code>-c2</code>) opens only two connections at a time.
+Many fast requests from one logged-in user look like abuse. The site can then end your
+session.</li>
+<li>The filters <code>"-*logout*"</code>, <code>"-*signout*"</code> and
+<code>"-*sign-out*"</code> stop HTTrack from following the logout link. A visit to that
+link ends your session. If the logout link of your site has a different name, add a
+filter for it. See the <a href="filters.html">filter syntax</a> page.</li>
+</ul>
+
+<h2 id="limits">Limits</h2>
+
+<ul>
+<li><b>Cookies expire.</b> A session can end after some minutes or some days. If the
+mirror starts to contain login pages again, log in again, with the button or by exporting the cookies,
+and continue the mirror.</li>
+<li><b>Bot protection can still refuse HTTrack.</b> Services such as Cloudflare tie their
+"clearance" cookie to your browser, so they can refuse HTTrack even with the right
+cookies and User-Agent. HTTrack writes a "Bot protection
+challenge" warning in its log when it sees a Cloudflare refusal.</li>
+<li><b>Respect the terms of the site.</b> A login does not give you the right to copy
+everything. Read the terms of use of the site, and read
+<a href="abuse.html">Using HTTrack responsibly</a>.</li>
+</ul>
+
+<!-- doc-chrome:bottom -->
+</main>
+</div>
+
+<dialog id="zoom" aria-label="Enlarged image"><img src="" alt=""></dialog>
+<!-- /doc-chrome:bottom -->
+
+<!-- doc-chrome:footer -->
+<footer>
+	<small>&copy; 1998-2026 Xavier Roche &amp; other contributors - Web Design: Leto Kauler.</small>
+	<a href="https://endsoftwarepatents.org/innovating-without-patents/" target="_blank" rel="noopener" title="This site is innovating without patents!"><img src="images/esp_chicklet.png" width="91" height="17" alt="End Software Patents"></a>
+</footer>
+<!-- /doc-chrome:footer -->
+
+</body>
+</html>

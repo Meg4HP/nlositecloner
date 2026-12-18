@@ -1,0 +1,135 @@
+/* ------------------------------------------------------------ */
+/*
+HTTrack Website Copier, Offline Browser for Windows and Unix
+Copyright (C) 1998 Xavier Roche and other contributors
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+Ethical use: we kindly ask that you NOT use this software to harvest email
+addresses or to collect any other private information about people. Doing so
+would dishonor our work and waste the many hours we have spent on it.
+
+Please visit our Website: http://www.httrack.com
+*/
+
+/* ------------------------------------------------------------ */
+/* File: libc-only helpers declared in htslib.h                 */
+/* Author: Xavier Roche                                         */
+/* ------------------------------------------------------------ */
+
+#include "htslib.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* user abort callback */
+static htsErrorCallback htsCallbackErr = NULL;
+
+HTSEXT_API void hts_set_error_callback(htsErrorCallback handler) {
+  htsCallbackErr = handler;
+}
+
+HTSEXT_API htsErrorCallback hts_get_error_callback(void) {
+  return htsCallbackErr;
+}
+
+const char *hts_strerror(int err, hts_buf buf) {
+  assertf(buf.p != NULL && buf.size != 0);
+  buf.p[0] = '\0';
+  /* Only the terminator fits, and the libcs disagree on that boundary. */
+  if (buf.size == 1)
+    return buf.p;
+#if !HTS_STRERROR_REENTRANT
+  /* This build has no reentrant form, so it stays racy. */
+  (void) strclipbuff(buf.p, buf.size, strerror(err));
+#elif defined(_MSC_VER)
+  (void) strerror_s(buf.p, buf.size, err);
+#elif defined(__USE_GNU)
+  {
+    /* Only __USE_GNU tells the GNU variant from the XSI one, because only
+       configure's probe sets _GNU_SOURCE. */
+    const char *const msg = strerror_r(err, buf.p, buf.size);
+
+    if (msg != NULL && msg != buf.p)
+      (void) strclipbuff(buf.p, buf.size, msg);
+  }
+#else
+  /* Nonzero is ERANGE or EINVAL, and buf may still hold a partial message. */
+  (void) strerror_r(err, buf.p, buf.size);
+#endif
+  buf.p[buf.size - 1] = '\0';
+  if (buf.p[0] == '\0')
+    (void) strclipbuff(buf.p, buf.size, "unknown error");
+  return buf.p;
+}
+
+// Copy a into catbuff lower-cased, and return catbuff.p.
+char *convtolower(hts_buf catbuff, const char *a) {
+  hts_buf_cpy(catbuff, a);
+  hts_lowcase(catbuff.p);
+  return catbuff.p;
+}
+
+/* File size, -1 if absent */
+/* Note: NOT utf-8 */
+LLint fsize(const char *s) {
+  STRUCT_STAT st;
+  int err;
+
+  if (!strnotempty(s)) // empty name: error
+    return -1;
+  /* _stat64, not stat(): the latter is 32-bit on MSVC */
+#ifdef _WIN32
+  err = _stat64(s, &st);
+#else
+  err = stat(s, &st);
+#endif
+  return err == 0 && S_ISREG(st.st_mode) ? st.st_size : -1;
+}
+
+/* fseeko/ftello, never fseek/ftell: ftell returns long, which cannot carry an
+   offset past 2GB on a 32-bit platform and fails with EOVERFLOW there. */
+LLint fpsize(FILE *fp) {
+  LLint oldpos, size;
+
+  if (!fp)
+    return -1;
+  oldpos = ftello(fp);
+  fseeko(fp, 0, SEEK_END);
+  size = ftello(fp);
+  fseeko(fp, oldpos, SEEK_SET);
+  return size;
+}
+
+int multipleStringMatch(const char *s, const char *match) {
+  int ret = 0;
+  String name = STRING_EMPTY;
+
+  if (match == NULL || s == NULL || *s == 0)
+    return 0;
+  for (; *match != 0; match++) {
+    StringClear(name);
+    for (; *match != 0 && *match != '\n'; match++) {
+      StringAddchar(name, *match);
+    }
+    if (StringLength(name) > 0 && strstr(s, StringBuff(name)) != NULL) {
+      ret = 1;
+      break;
+    }
+  }
+  StringFree(name);
+  return ret;
+}

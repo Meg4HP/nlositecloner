@@ -1,0 +1,790 @@
+/* ------------------------------------------------------------ */
+/*
+HTTrack Website Copier, Offline Browser for Windows and Unix
+Copyright (C) 1998 Xavier Roche and other contributors
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+Ethical use: we kindly ask that you NOT use this software to harvest email
+addresses or to collect any other private information about people. Doing so
+would dishonor our work and waste the many hours we have spent on it.
+
+Please visit our Website: http://www.httrack.com
+*/
+
+/* ------------------------------------------------------------ */
+/* File: htsshow.c console progress info                        */
+/* Only used on Linux & FreeBSD versions                        */
+/* Author: Xavier Roche                                         */
+/* ------------------------------------------------------------ */
+
+#include "httrack-library.h"
+
+#include "htsglobal.h"
+#include "htsbase.h"
+#include "htsopt.h"
+#include "htsdefines.h"
+#include "htsstats.h"
+#include "htslib.h"
+#include "htscharset.h"
+#include "htsbacktrace.h"
+#include "htsthread.h"
+
+/* Static definitions */
+static int linput(FILE *fp, hts_buf s);
+
+// htswrap_add
+#include "htswrap.h"
+
+/* specific definitions */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <time.h>
+#ifdef HAVE_SYS_TYPES_H
+#include <sys/types.h>
+#endif
+#ifdef HAVE_SYS_STAT_H
+#include <sys/stat.h>
+#endif
+#ifdef HAVE_UNISTD_H
+#include <unistd.h>
+#endif
+#ifdef HAVE_SYS_IOCTL_H
+#include <sys/ioctl.h>
+#endif
+#ifdef _WIN32
+#include <io.h>    /* _isatty, _setmode */
+#include <fcntl.h> /* _O_BINARY */
+#endif
+/* END specific definitions */
+
+static int __cdecl htsshow_start(t_hts_callbackarg * carg, httrackp * opt);
+static int __cdecl htsshow_chopt(t_hts_callbackarg * carg, httrackp * opt);
+static int __cdecl htsshow_end(t_hts_callbackarg *carg, httrackp *opt);
+static int __cdecl htsshow_loop(t_hts_callbackarg * carg, httrackp * opt,
+                                lien_back * back, int back_max, int back_index,
+                                int lien_n, int lien_tot, int stat_time,
+                                hts_stat_struct * stats);
+static const char *__cdecl htsshow_query(t_hts_callbackarg * carg,
+                                         httrackp * opt, const char *question);
+static const char *__cdecl htsshow_query2(t_hts_callbackarg * carg,
+                                          httrackp * opt, const char *question);
+static const char *__cdecl htsshow_query3(t_hts_callbackarg *carg,
+                                          httrackp *opt, const char *question);
+
+static void vt_clear(void);
+static void vt_home(void);
+
+// ISO VT100/220 definitions
+#define VT_COL_TEXT_BLACK "30"
+#define VT_COL_TEXT_BLUE "34"
+//
+#define VT_GOTOXY(X,Y)  "\33["Y";"X"f"
+#define VT_COLOR(C)     "\33["C"m"
+#define VT_RESET "\33[m"
+#define VT_BOLD         "\33[1m"
+#define VT_UNBOLD "\33[22m"
+//
+#define VT_CLREOL "\33[K"
+#define VT_CLRSCR "\33[2J"
+
+//
+static void vt_clear(void) {
+  printf("%s%s%s", VT_RESET, VT_CLRSCR, VT_GOTOXY("1", "0"));
+}
+static void vt_home(void) {
+  printf("%s%s", VT_RESET, VT_GOTOXY("1", "0"));
+}
+
+/* Last known terminal geometry; the defaults are the classic VT100 size. */
+static int term_cols = 80;
+static int term_rows = 24;
+
+/* The library's hts_stdout_isterminal() is hidden by -fvisibility=hidden. */
+static hts_boolean stdout_isterminal(void) {
+#ifdef _WIN32
+  return _isatty(_fileno(stdout)) ? HTS_TRUE : HTS_FALSE;
+#else
+  return isatty(fileno(stdout)) ? HTS_TRUE : HTS_FALSE;
+#endif
+}
+
+/* Returns HTS_TRUE if the terminal size changed since the last call. */
+static hts_boolean vt_size_refresh(void) {
+  int cols = 0;
+  int rows = 0;
+
+#ifdef _WIN32
+  CONSOLE_SCREEN_BUFFER_INFO info;
+  const HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+
+  if (console != INVALID_HANDLE_VALUE &&
+      GetConsoleScreenBufferInfo(console, &info)) {
+    cols = info.srWindow.Right - info.srWindow.Left + 1;
+    rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+  }
+#elif defined(TIOCGWINSZ)
+  struct winsize ws;
+
+  if (ioctl(fileno(stdout), TIOCGWINSZ, &ws) == 0) {
+    cols = ws.ws_col;
+    rows = ws.ws_row;
+  }
+#endif
+  if (cols <= 0)
+    cols = 80;
+  if (rows <= 0)
+    rows = 24;
+  if (cols == term_cols && rows == term_rows)
+    return HTS_FALSE;
+  term_cols = cols;
+  term_rows = rows;
+  return HTS_TRUE;
+}
+
+//
+
+/*
+#define STYLE_STATVALUES VT_COLOR(VT_COL_TEXT_BLACK)
+#define STYLE_STATTEXT   VT_COLOR(VT_COL_TEXT_BLUE)   
+*/
+#define STYLE_STATVALUES VT_BOLD
+#define STYLE_STATTEXT   VT_UNBOLD
+#define STYLE_STATRESET VT_UNBOLD
+/* Rows the stats block and "Current job" take above the in-progress list. */
+#define NStatsHeaderRows 7
+
+static int use_show;
+static httrackp *global_opt = NULL;
+
+/* Raised by sig_leave(), drained from the engine's own thread: the log line it
+   stands for goes through hts_log_print(), which allocates and takes locks. */
+static volatile sig_atomic_t stop_log_pending = 0;
+
+/* Write out what the ^C handler could only flag. */
+static void sig_drain_pending(httrackp *opt) {
+  if (stop_log_pending) {
+    stop_log_pending = 0;
+    hts_log_print(opt, LOG_ERROR, "Exit requested by shell or user");
+  }
+}
+
+static void signal_handlers(void);
+
+/* Seconds the exit wait may outlast what is left of --max-time. */
+#define EXIT_WAIT_GRACE 5
+
+static htsmutex exit_wait_lock = HTSMUTEX_INIT;
+static hts_boolean exit_wait_done = HTS_FALSE;
+/* Kept reachable once abandoned, so a leak checker at exit does not flag it. */
+static httrackp *volatile exit_abandoned_opt = NULL;
+
+/* Runs on its own worker, so it waits for every thread but itself. */
+static void exit_wait_thread(void *arg) {
+  (void) arg;
+  htsthread_wait_n(1);
+  hts_mutexlock(&exit_wait_lock);
+  exit_wait_done = HTS_TRUE;
+  hts_mutexrelease(&exit_wait_lock);
+}
+
+/* Waits at most --max-time plus a grace, because getaddrinfo() can hang.
+   HTS_FALSE means threads still run, so opt must stay. */
+static hts_boolean exit_wait_threads(const httrackp *opt) {
+  TStamp left, deadline;
+
+  if (opt->maxtime <= 0 || hts_newthread_checked(exit_wait_thread, NULL) != 0) {
+    htsthread_wait();
+    return HTS_TRUE;
+  }
+  left =
+      (TStamp) opt->maxtime - ((TStamp) time(NULL) - HTS_STAT.stat_timestart);
+  if (left < 0)
+    left = 0;
+  deadline = mtime_local() + (left + EXIT_WAIT_GRACE) * 1000;
+  for (;;) {
+    hts_boolean done;
+
+    hts_mutexlock(&exit_wait_lock);
+    done = exit_wait_done;
+    hts_mutexrelease(&exit_wait_lock);
+    if (done)
+      return HTS_TRUE;
+    if (mtime_local() >= deadline)
+      return HTS_FALSE;
+    Sleep(50);
+  }
+}
+
+#ifdef _WIN32
+/* A text-mode stdout writes \r\n, and a WSL2 test shell keeps the CR. */
+static void hts_binary_stdio(void) {
+  if (getenv("HTS_BINARY_STDIO") != NULL) {
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+  }
+}
+#endif
+
+int main(int argc, char **argv) {
+  int ret = 0;
+  httrackp *opt;
+
+#ifdef _WIN32
+  hts_binary_stdio();
+  hts_argv_utf8(&argc, &argv);
+  if (!hts_winsock_start())
+    return 1;
+#endif
+
+  signal_handlers();
+  hts_init();
+
+  /* hts_create_opt() allocates the library's size, so a bigger caller would
+     run past it, but a smaller one only touches the prefix it knows. */
+  if (sizeof(httrackp) > hts_sizeof_opt()) {
+    fprintf(stderr,
+            "this httrack %s needs an option structure of %lu bytes, but "
+            "library version %s has %lu\n",
+            HTTRACK_VERSIONID, (unsigned long) sizeof(httrackp), hts_version(),
+            (unsigned long) hts_sizeof_opt());
+    abortLog("incompatible httrack library version, please update both httrack and its library");
+  }
+
+  opt = global_opt = hts_create_opt();
+  assert(opt->size_httrackp >= sizeof(httrackp));
+
+  CHAIN_FUNCTION(opt, start, htsshow_start, NULL);
+  CHAIN_FUNCTION(opt, end, htsshow_end, NULL);
+  CHAIN_FUNCTION(opt, chopt, htsshow_chopt, NULL);
+  CHAIN_FUNCTION(opt, query, htsshow_query, NULL);
+  CHAIN_FUNCTION(opt, query2, htsshow_query2, NULL);
+  CHAIN_FUNCTION(opt, query3, htsshow_query3, NULL);
+  CHAIN_FUNCTION(opt, loop, htsshow_loop, NULL);
+
+  ret = hts_main2(argc, argv, opt);
+  if (ret) {
+    fprintf(stderr, "* %s\n", hts_errmsg(opt));
+  }
+  global_opt = NULL;
+  /* pending threads still read opt */
+  if (exit_wait_threads(opt)) {
+    hts_free_opt(opt);
+    hts_uninit();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+  } else {
+    exit_abandoned_opt = opt;
+    fprintf(stderr, "* Exiting without waiting for engine threads still "
+                    "running after --max-time\n");
+  }
+
+  return ret;
+}
+
+/* CALLBACK FUNCTIONS */
+
+static int __cdecl htsshow_start(t_hts_callbackarg * carg, httrackp * opt) {
+  use_show = 0;
+  /* Cursor addressing needs a screen; the ENTER toggle re-enters here. */
+  if (opt->verbosedisplay == HTS_VERBOSE_FULL && stdout_isterminal()) {
+    use_show = 1;
+    (void) vt_size_refresh();
+    vt_clear();
+  }
+  return 1;
+}
+static int __cdecl htsshow_chopt(t_hts_callbackarg * carg, httrackp * opt) {
+  return htsshow_start(carg, opt);
+}
+static int __cdecl htsshow_end(t_hts_callbackarg * carg, httrackp * opt) {
+  sig_drain_pending(opt);
+  return 1;
+}
+static int __cdecl htsshow_loop(t_hts_callbackarg * carg, httrackp * opt, lien_back * back, int back_max, int back_index, int lien_n, int lien_tot, int stat_time, hts_stat_struct * stats) {   // appelé à chaque boucle de HTTrack
+  static TStamp prev_mytime = 0;        /* ok */
+  static t_InpInfo SInfo;       /* ok */
+
+  //
+  TStamp mytime;
+  int rate = 0;
+  char st[256];
+
+  //
+  int stat_written = -1;
+  int stat_updated = -1;
+  int stat_errors = -1;
+  int stat_warnings = -1;
+  int stat_infos = -1;
+  int nbk = -1;
+  int stat_nsocket = -1;
+  LLint stat_bytes = -1;
+  LLint stat_bytes_recv = -1;
+  int irate = -1;
+
+  sig_drain_pending(opt);
+
+  if (stats) {
+    stat_written = stats->stat_files;
+    stat_updated = stats->stat_updated_files;
+    stat_errors = stats->stat_errors;
+    stat_warnings = stats->stat_warnings;
+    stat_infos = stats->stat_infos;
+    nbk = stats->nbk;
+    stat_nsocket = stats->stat_nsocket;
+    irate = (int) stats->rate;
+    stat_bytes = stats->nb;
+    stat_bytes_recv = stats->HTS_TOTAL_RECV;
+  }
+
+  if (!use_show)
+    return 1;
+
+  mytime = mtime_local();
+  if ((stat_time > 0) && (stat_bytes_recv > 0))
+    rate = (int) (stat_bytes_recv / stat_time);
+  else
+    rate = 0;                   // pas d'infos
+
+  /* Infos */
+  if (stat_bytes >= 0)
+    SInfo.stat_bytes = stat_bytes;      // bytes
+  if (stat_time >= 0)
+    SInfo.stat_time = stat_time;        // time
+  if (lien_tot >= 0)
+    SInfo.lien_tot = lien_tot;  // nb liens
+  if (lien_n >= 0)
+    SInfo.lien_n = lien_n;      // scanned
+  SInfo.stat_nsocket = stat_nsocket;    // socks
+  if (rate > 0)
+    SInfo.rate = rate;          // rate
+  if (irate >= 0)
+    SInfo.irate = irate;        // irate
+  if (SInfo.irate < 0)
+    SInfo.irate = SInfo.rate;
+  if (nbk >= 0)
+    SInfo.stat_back = nbk;
+  if (stat_written >= 0)
+    SInfo.stat_written = stat_written;
+  if (stat_updated >= 0)
+    SInfo.stat_updated = stat_updated;
+  if (stat_errors >= 0)
+    SInfo.stat_errors = stat_errors;
+  if (stat_warnings >= 0)
+    SInfo.stat_warnings = stat_warnings;
+  if (stat_infos >= 0)
+    SInfo.stat_infos = stat_infos;
+
+  if (((mytime - prev_mytime) > 100) || ((mytime - prev_mytime) < 0)) {
+    strc_int2bytes2 strc, strc2, strc3;
+
+    prev_mytime = mytime;
+
+    /* A resize leaves stale wrapped text on screen: repaint everything. */
+    if (vt_size_refresh())
+      vt_clear();
+
+    st[0] = '\0';
+    qsec2str_sized(st, sizeof(st), stat_time);
+    vt_home();
+    printf(VT_GOTOXY("1", "1")
+           VT_CLREOL STYLE_STATTEXT "Bytes saved:" STYLE_STATVALUES " \t%s" "\t"
+           VT_CLREOL VT_GOTOXY("40", "1")
+           STYLE_STATTEXT "Links scanned:" STYLE_STATVALUES " \t%d/%d (+%d)"
+           VT_CLREOL "\n" VT_CLREOL VT_GOTOXY("1", "2")
+           STYLE_STATTEXT "Time:" " \t" STYLE_STATVALUES "%s" "\t" VT_CLREOL
+           VT_GOTOXY("40", "2")
+           STYLE_STATTEXT "Files written:" " \t" STYLE_STATVALUES "%d" VT_CLREOL
+           "\n" VT_CLREOL VT_GOTOXY("1", "3")
+           STYLE_STATTEXT "Transfer rate:" " \t" STYLE_STATVALUES "%s (%s)" "\t"
+           VT_CLREOL VT_GOTOXY("40", "3")
+           STYLE_STATTEXT "Files updated:" " \t" STYLE_STATVALUES "%d" VT_CLREOL
+           "\n" VT_CLREOL VT_GOTOXY("1", "4")
+           STYLE_STATTEXT "Active connections:" " \t" STYLE_STATVALUES "%d" "\t"
+           VT_CLREOL VT_GOTOXY("40", "4")
+           STYLE_STATTEXT "Errors:" STYLE_STATVALUES " \t" STYLE_STATVALUES "%d"
+           VT_CLREOL "\n" STYLE_STATRESET,
+           /* */
+           (char *) int2bytes(&strc, SInfo.stat_bytes), (int) lien_n,
+           (int) SInfo.lien_tot, (int) nbk, (char *) st,
+           (int) SInfo.stat_written, (char *) int2bytessec(&strc2, SInfo.irate),
+           (char *) int2bytessec(&strc3, SInfo.rate), (int) SInfo.stat_updated,
+           (int) SInfo.stat_nsocket, (int) SInfo.stat_errors
+           /* */
+      );
+
+    if (back_index >= 0 && back_max > 0) { // only with a backing table
+      t_StatsBuffer StatsBuffer[NStatsBuffer];
+
+      /* Keep the frame within the terminal, or it scrolls the stats away. */
+      const int nstats = hts_min_int(
+          NStatsBuffer, hts_max_int(0, term_rows - NStatsHeaderRows));
+      /* URL budget: half the width, i.e. the historical 40 at 80 columns. */
+      const int maxurl = hts_min_int((int) sizeof(StatsBuffer[0].name) - 1,
+                                     hts_max_int(16, term_cols / 2));
+
+      (void) stats_collect_rows(opt, back, back_max, back_index, StatsBuffer,
+                                nstats, maxurl);
+
+      /* LF */
+      printf("%s\n", VT_CLREOL);
+
+      /* Display current job */
+      {
+        int parsing = 0;
+
+        printf("Current job: ");
+        if (!(parsing = hts_is_parsing(opt, -1)))
+          printf("receiving files");
+        else {
+          switch (hts_is_testing(opt)) {
+          case 0:
+            printf("parsing HTML file (%d%%)", parsing);
+            break;
+          case 1:
+            printf("parsing HTML file: testing links (%d%%)", parsing);
+            break;
+          case 2:
+            printf("purging files");
+            break;
+          case 3:
+            printf("loading cache");
+            break;
+          case 4:
+            printf("waiting (scheduler)");
+            break;
+          case 5:
+            printf("waiting (throttle)");
+            break;
+          }
+        }
+        printf("%s\n", VT_CLREOL);
+      }
+
+      /* Display background jobs */
+      {
+        int i;
+
+        for (i = 0; i < nstats; i++) {
+          if (strnotempty(StatsBuffer[i].state)) {
+            printf(VT_CLREOL " %s - \t%s%s \t%s / \t%s", StatsBuffer[i].state,
+                   StatsBuffer[i].name, StatsBuffer[i].file, int2bytes(&strc,
+                                                                       StatsBuffer
+                                                                       [i].
+                                                                       size),
+                   int2bytes(&strc2, StatsBuffer[i].sizetot)
+              );
+          }
+          printf("%s\n", VT_CLREOL);
+        }
+      }
+    }
+  }
+
+  return 1;
+}
+static const char *__cdecl htsshow_query(t_hts_callbackarg * carg,
+                                         httrackp * opt, const char *question) {
+  static char s[12] = "";       /* ok */
+
+  printf("%s\nPress <Y><Enter> to confirm, <N><Enter> to abort\n", question);
+  io_flush;
+  linput(stdin, HTS_BUF_N(s, 4));
+  return s;
+}
+static const char *__cdecl htsshow_query2(t_hts_callbackarg * carg,
+                                          httrackp * opt,
+                                          const char *question) {
+  static char s[12] = "";       /* ok */
+
+  printf("%s\nPress <Y><Enter> to confirm, <N><Enter> to abort\n", question);
+  io_flush;
+  linput(stdin, HTS_BUF_N(s, 4));
+  return s;
+}
+static const char *__cdecl htsshow_query3(t_hts_callbackarg * carg,
+                                          httrackp * opt,
+                                          const char *question) {
+  static char line[256];        /* ok */
+
+  printf("\n" "A link, %s, is located beyond this mirror scope.\n"
+         "What should I do? (type in the choice + enter)\n\n"
+         "* Ignore all further links and do not ask any more questions\n"
+         "0 Ignore this link (default if empty entry)\n"
+         "1 Ignore directory and lower structures\n" "2 Ignore all domain\n"
+         "\n" "4 Get only this page/link, but not links inside this page\n"
+         "5 Mirror this link (useful)\n"
+         "6 Mirror all links located on the same domain as this link\n" "\n",
+         question);
+  /* the domain scopes are host-dependent, so the engine enumerates them */
+  {
+    char scope[HTS_URLMAXSIZE];
+    int k;
+
+    for (k = 0; hts_wizard_host_scope(question, k, scope, sizeof(scope)); k++)
+      printf("%d Mirror %s and every host below it\n",
+             HTS_WIZARD_SCOPE_INCLUDE + k, scope);
+    for (k = 0; hts_wizard_host_scope(question, k, scope, sizeof(scope)); k++)
+      printf("%d Ignore %s and every host below it\n",
+             HTS_WIZARD_SCOPE_EXCLUDE + k, scope);
+    if (k != 0)
+      printf("\n");
+  }
+  do {
+    printf(">> ");
+    io_flush;
+    linput(stdin, HTS_BUF_N(line, 200));
+    /* linput() hides EOF, so check the stream or this prompt loops forever */
+    if (!strnotempty(line) && (feof(stdin) || ferror(stdin)))
+      strcpybuff(line, "*"); /* refuse this link and ask nothing more */
+  } while(!strnotempty(line));
+  printf("ok..\n");
+  return line;
+}
+
+/* *** Various functions *** */
+
+static int linput(FILE *fp, hts_buf s) {
+  int c;
+  size_t j = 0;
+
+  do {
+    c = fgetc(fp);
+    if (c != EOF) {
+      switch (c) {
+      case '\t':
+      case '\f':
+      case '\r':
+        break;
+      case '\n':
+        c = -1;
+        break;
+      default:
+        s.p[j++] = (char) c;
+        break;
+      }
+    }
+  } while ((c != -1) && (c != EOF) && (j + 1 < s.size));
+  if (j + 1 == s.size && c != -1 && c != EOF) {
+    /* Stopped at the bound: consume the newline, or the next read returns "" */
+    while ((c = fgetc(fp)) == 13)
+      ;
+    if (c != 10 && c != EOF)
+      ungetc(c, fp);
+  }
+  s.p[j] = '\0';
+  return (int) j;
+}
+
+// Signal handlers (SIGHUP & co, Unix)
+//
+/* Handlers may only write() and set a volatile sig_atomic_t, because printf
+   takes locks the interrupted thread may hold. Each one restores errno. */
+#define SIG_FD_OUT 1
+#define SIG_FD_ERR 2
+
+static void sig_print(int fd, const char *msg, size_t len) {
+  /* MSVC's write() counts in unsigned int and answers in int */
+  (void) (write(fd, msg, (unsigned int) len) == (int) len);
+}
+
+#define SIG_PRINT(fd, lit) sig_print((fd), (lit), sizeof(lit) - 1)
+
+/* Writes "<prefix><code>)\n" without printf. */
+static void sig_print_code(int fd, const char *prefix, size_t len, int code) {
+  char buffer[256];
+  unsigned int size;
+
+  if (len > sizeof(buffer) - 16)
+    len = sizeof(buffer) - 16;
+  memcpy(buffer, prefix, len);
+  size = (unsigned int) len;
+  size += hts_print_num(&buffer[size], code);
+  buffer[size++] = ')';
+  buffer[size++] = '\n';
+  sig_print(fd, buffer, size);
+}
+
+#define SIG_PRINT_CODE(fd, lit, code)                                          \
+  sig_print_code((fd), (lit), sizeof(lit) - 1, (code))
+
+static void sig_ignore(int code) { // ignore the signal
+}
+
+static void sig_term(int code) { // quit at once (never returns)
+  SIG_PRINT_CODE(SIG_FD_ERR, "\nProgram terminated (signal ", code);
+  /* exit() runs OpenSSL's teardown, which can deadlock on a held malloc lock */
+  _exit(0);
+}
+
+static void sig_finish(int code) { // finish the mirror, then quit
+  const int saved = errno;
+
+  signal(code, sig_term); // quit at once if asked again
+  if (global_opt != NULL) {
+    hts_store_release_int(&global_opt->state.exit_xh, 1);
+  }
+  SIG_PRINT_CODE(SIG_FD_ERR, "\nExit requested to engine (signal ", code);
+  errno = saved;
+}
+
+#ifndef _WIN32
+static void sig_doback(int blind);
+
+static void sig_back(int code) { // ^Z: suspend, or go to the background
+  const int saved = errno;
+
+  if (global_opt != NULL && !global_opt->background_on_suspend) {
+    signal(SIGTSTP, SIG_DFL);   // ^Z
+    SIG_PRINT(SIG_FD_OUT, "\nInterrupting the program.\n");
+    kill(getpid(), SIGTSTP);
+  } else {
+    // Background the process.
+    signal(code, sig_ignore);
+    sig_doback(0);
+  }
+  errno = saved;
+}
+
+static void sig_brpipe(int code) {      // treat if necessary
+  const int saved = errno;
+
+  signal(code, sig_brpipe);
+  errno = saved;
+}
+
+static void sig_doback(int blind) { // go to the background
+  int out = -1;
+
+  //
+  SIG_PRINT(SIG_FD_OUT, "\nMoving into background to complete the mirror...\n");
+
+  if (global_opt != NULL) {
+    // suppress logging and asking lousy questions
+    global_opt->quiet = HTS_TRUE;
+    global_opt->verbosedisplay = HTS_VERBOSE_NONE;
+  }
+
+  if (!blind)
+    out = open("hts-nohup.out", O_CREAT | O_WRONLY, S_IRUSR | S_IWUSR);
+  if (out == -1)
+    out = open("/dev/null", O_WRONLY, S_IRUSR | S_IWUSR);
+  if (out != -1) {
+    dup2(out, 0);
+    dup2(out, 1);
+    dup2(out, 2);
+  }
+  //
+  switch (fork()) {
+  case 0:
+    break;
+  case -1:
+    SIG_PRINT(SIG_FD_ERR, "Error: can not fork process\n");
+    break;
+  default:                     // pere
+    _exit(0);
+    break;
+  }
+}
+#endif
+
+static void sig_fatal(int code) {
+  const char msg[] = "\nCaught signal ";
+  const char msgreport[] =
+    "\nPlease report the problem at http://forum.httrack.com\n";
+  char buffer[256];
+  unsigned int size;
+
+  signal(code, SIG_DFL);
+  signal(SIGABRT, SIG_DFL);
+
+  memcpy(buffer, msg, sizeof(msg) - 1);
+  size = sizeof(msg) - 1;
+  size += hts_print_num(&buffer[size], code);
+  buffer[size++] = '\n';
+  sig_print(SIG_FD_ERR, buffer, size);
+  hts_print_backtrace();
+  SIG_PRINT(SIG_FD_ERR, msgreport);
+  abort();
+}
+
+static void sig_leave(int code) {
+  const int saved = errno;
+
+  if (global_opt != NULL && global_opt->state._hts_in_mirror) {
+    signal(code, sig_term); // quit at once if asked again
+    SIG_PRINT(SIG_FD_OUT,
+              "\n** Finishing pending transfers.. press again ^C to quit.\n");
+    // ask for stop, and leave the log line to sig_drain_pending()
+    stop_log_pending = 1;
+    hts_store_release_int(&global_opt->state.stop, 1);
+    errno = saved;
+  } else {
+    sig_term(code); /* never returns */
+  }
+}
+
+/* SA_ONSTACK, so a stack-overflow SIGSEGV still reaches sig_fatal: the faulting
+   stack has no room left for a signal frame, and the kernel then kills the
+   process with no diagnostic at all (#866). */
+static void install_fatal_handler(int code) {
+#ifdef SA_ONSTACK
+  struct sigaction sa;
+
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = sig_fatal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_ONSTACK;
+  if (sigaction(code, &sa, NULL) == 0)
+    return;
+#endif
+  signal(code, sig_fatal);
+}
+
+static void signal_handlers(void) {
+  hts_backtrace_init();
+  // the main thread keeps its alternate stack until exit
+  (void) !hts_backtrace_altstack();
+  /* The crawl recurses in the engine's workers, so they need one too (#969). */
+  hts_set_thread_hooks(hts_backtrace_altstack, hts_backtrace_altstack_release);
+#ifdef _WIN32
+  signal(SIGINT, sig_leave);    // ^C
+  signal(SIGTERM, sig_finish);  // kill <process>
+#else
+  signal(SIGTSTP, sig_back);    // ^Z
+  signal(SIGTERM, sig_finish);  // kill <process>
+  signal(SIGINT, sig_leave);    // ^C
+  signal(SIGPIPE, sig_brpipe);  // broken pipe (write into non-opened socket)
+  signal(SIGCHLD, sig_ignore);  // child change status
+#endif
+#ifdef SIGABRT
+  install_fatal_handler(SIGABRT); // abort
+#endif
+#ifdef SIGBUS
+  install_fatal_handler(SIGBUS); // bus error
+#endif
+#ifdef SIGILL
+  install_fatal_handler(SIGILL); // illegal instruction
+#endif
+#ifdef SIGSEGV
+  install_fatal_handler(SIGSEGV); // segmentation violation
+#endif
+}
+
+// fin routines de détournement de SIGHUP & co

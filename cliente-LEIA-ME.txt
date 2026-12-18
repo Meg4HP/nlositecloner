@@ -1,0 +1,87 @@
+SITECLONER - REQUISITOS E COMO USAR
+
+REQUISITOS
+- Windows 10 ou Windows 11, 64 bits (x64).
+  Esta versão foi testada no Windows 11.
+- Conexão com a internet para baixar os sites.
+- Uma pasta de destino vazia, com permissão de gravação.
+- Espaço livre suficiente para os arquivos do site que será baixado.
+
+PRECISO INSTALAR PYTHON?
+Não. Esta versão é portátil e já inclui o necessário para funcionar.
+Não é preciso instalar Python, HTTrack ou bibliotecas separadamente.
+
+COMO ABRIR E USAR
+1. Abra SiteCloner.exe com dois cliques.
+2. Cole o link do site.
+3. Clique em Escolher pasta e selecione uma pasta vazia.
+4. Clique em Baixar site e aguarde a conclusão.
+5. Use Abrir pasta para acessar os arquivos ou Exportar ZIP para compactá-los.
+
+As configurações adicionais ficam em Opções avançadas.
+
+COOKIES DE SESSÃO — OPCIONAL
+Em Opções avançadas, cole os cookies no campo Cookies de sessão.
+O campo aceita JSON, header Cookie (ou nome=valor; outro=valor) e Netscape.
+Importar arquivo no campo apenas preenche esse mesmo campo com um TXT/JSON;
+você pode editar o conteúdo antes de baixar. Não há uma segunda configuração
+baseada no arquivo selecionado.
+
+Quando usar cookies, escolha uma pasta vazia. Os dados de sessão não são
+incluídos nos arquivos do clone nem salvos nas preferências. Os arquivos de
+estado da sessão usada pelo motor são temporários; uma tentativa interrompida
+com cookies não pode ser retomada a partir desse estado. Os cookies não
+substituem outros requisitos de acesso exigidos pelo site.
+
+TENTAR DETECTAR FRAMEWORKS
+Em Opções avançadas existe a caixa Tentar detectar frameworks.
+Ela vem desmarcada. Assim, o programa usa o clonador tradicional.
+
+Se você marcar a caixa, o programa verifica a página inicial e usa a rotina
+especializada somente quando encontra os dois tipos de bundle necessários.
+O navegador de apoio já está incluído e trabalha sem abrir janela.
+Não é necessário instalar Python, Playwright ou Chromium separadamente.
+
+Essa rotina tenta preservar scripts, navegação e interações, testa a cópia e
+pode corrigir recursos ausentes. O resultado da verificação fica em
+SITECLONER-framework-validacao.txt. Leia esse arquivo para conhecer eventuais
+limitações. Se a rotina falhar, o programa tenta o clonador tradicional e
+registra o motivo em SITECLONER-framework-fallback.txt.
+
+COMO VISUALIZAR UMA CÓPIA DE FRAMEWORK
+Depois do download, clique em Ver cópia. O programa inicia o servidor local
+automaticamente e copia seu endereço. Abra esse endereço no seu navegador e
+mantenha o SiteCloner aberto enquanto estiver usando a cópia.
+
+Para visualizar depois, o arquivo visualizar-site.cmd da pasta clonada inicia
+a visualização usando a instalação do SiteCloner que gerou a cópia. Se você
+mover ou remover essa instalação, o atalho precisará do SiteCloner disponível
+no caminho original. O programa não abre uma janela de navegador sozinho.
+
+APIS E SERVIÇOS ONLINE
+As APIs continuam acessando os serviços originais em tempo real.
+Nenhuma resposta identificada como API é salva para simulação ou uso local.
+Autenticação, permissões e regras de CORS dos serviços originais continuam
+necessárias. A cópia não reproduz serviços, contas nem bancos de dados.
+
+RELATÓRIO DE LINKS E REDIRECIONAMENTOS
+Após concluir a clonagem, o programa gera o arquivo
+SITECLONER-links-e-redirecionamentos.txt na pasta onde o site foi salvo.
+
+Esse relatório indica os arquivos e as linhas com links absolutos e
+possíveis redirecionamentos, incluindo links e redirects para sites externos.
+Consulte o relatório para revisar e modificar esses endereços manualmente,
+se necessário. O relatório também acompanha o ZIP exportado.
+
+PIXELS E RASTREAMENTO
+Será necessário modificar/adicionar pixels (facebook, utmify, etc) manualmente.
+
+COMO COPIAR PARA OUTRO COMPUTADOR
+Copie a pasta SiteCloner inteira, incluindo a subpasta _internal.
+O executável precisa dos arquivos dessa subpasta para funcionar.
+Não há instalação nem configuração de Python para o usuário.
+
+COMPATIBILIDADE
+O aplicativo usa componentes de 64 bits; Windows de 32 bits não é compatível.
+O suporte do Python incluído começa no Windows 10:
+https://docs.python.org/3.14/using/windows.html#supported-windows-versions

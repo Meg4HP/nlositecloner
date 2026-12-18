@@ -1,0 +1,2015 @@
+/* ------------------------------------------------------------ */
+/*
+HTTrack Website Copier, Offline Browser for Windows and Unix
+Copyright (C) 2026 Xavier Roche and other contributors
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+Ethical use: we kindly ask that you NOT use this software to harvest email
+addresses or to collect any other private information about people. Doing so
+would dishonor our work and waste the many hours we have spent on it.
+
+Please visit our Website: http://www.httrack.com
+*/
+
+/* ------------------------------------------------------------ */
+/* File: htsopt_selftest.c subroutines:                         */
+/*       self-tests for options, aliases and the log callback   */
+/* Author: Xavier Roche                                         */
+/* ------------------------------------------------------------ */
+
+#include "htsselftest_int.h"
+#include "htsmirror.h"
+#include <limits.h>
+#include <stdint.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
+/* What the build's optional features came out as, so a test gates on the binary
+   rather than on the platform it guessed from. */
+static int st_features(httrackp *opt, int argc, char **argv) {
+  printf("brotli %d\n", HTS_USEBROTLI ? 1 : 0);
+  printf("zstd %d\n", HTS_USEZSTD ? 1 : 0);
+#if (defined(__linux) && defined(HAVE_BACKTRACE))
+  printf("backtrace 1\n");
+#else
+  printf("backtrace 0\n");
+#endif
+#if (defined(HTS_USEICONV) && (HTS_USEICONV == 0))
+  printf("iconv 0\n");
+#else
+  printf("iconv 1\n");
+#endif
+#ifdef HTS_CRASH_TEST
+  printf("crashtest 1\n");
+#else
+  printf("crashtest 0\n");
+#endif
+  /* The kernel, not the build, decides whether MPTCP can be opened. */
+  printf("mptcp %d\n", hts_mptcp_available() ? 1 : 0);
+  printf("mptcpinfo %d\n", hts_mptcp_reports() ? 1 : 0);
+  return 0;
+}
+
+// -#test=footerfmt <template>: expand a -%F footer with fixed values (drives
+// tests/01_engine-footerfmt.test). Also asserts the published field names and
+// the overflow/zero-size returns the CLI cap keeps out of reach.
+static int st_footerfmt(httrackp *opt, int argc, char **argv) {
+  // Spelled out, not read back from the engine: these ten are the published
+  // contract front ends validate their templates against.
+  static const char *const names[] = {
+      "addr",    "path", "url",     "date",   "lastmodified",
+      "version", "mime", "charset", "status", "size"};
+  // Filled by id, as htsparse.c does, so the .test's expected strings pin each
+  // name to its enum slot; a positional list would not see them drift apart.
+  const char *values[HTS_FOOTER_FIELD_COUNT] = {NULL};
+  size_t i;
+  char out[1024];
+  char tiny[4];
+
+  values[HTS_FOOTER_ADDR] = "host.example";
+  values[HTS_FOOTER_PATH] = "/dir/page.html";
+  values[HTS_FOOTER_URL] = "http://host.example/dir/page.html";
+  values[HTS_FOOTER_DATE] = "DATE";
+  values[HTS_FOOTER_LASTMODIFIED] = "LASTMOD";
+  values[HTS_FOOTER_VERSION] = "VER";
+  values[HTS_FOOTER_MIME] = "text/html";
+  values[HTS_FOOTER_CHARSET] = "utf-8";
+  values[HTS_FOOTER_STATUS] = "200";
+  values[HTS_FOOTER_SIZE] = "1234";
+
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    assertf(hts_footer_field_ok(names[i]) == HTS_TRUE);
+  }
+  assertf(!hts_footer_field_ok(NULL));
+  assertf(!hts_footer_field_ok(""));
+  assertf(!hts_footer_field_ok("nosuchfield"));
+  // A prefix or a longer name must not match, or "{addr}" and "{addrx}" would
+  // validate alike.
+  assertf(!hts_footer_field_ok("add"));
+  assertf(!hts_footer_field_ok("addrx"));
+  // The expander is case-sensitive and would emit "{ADDR}" verbatim.
+  assertf(!hts_footer_field_ok("Addr"));
+  // Overflow (named and legacy) and a zero-size buffer must return <0, never
+  // truncate silently or write out of bounds.
+  assertf(hts_footer_format(HTS_BUF(tiny), "{addr}", values) < 0);
+  assertf(hts_footer_format(HTS_BUF(tiny), "a %s b", values) < 0);
+  assertf(hts_footer_format(HTS_BUF_N(out, 0), "", values) < 0);
+  // An exact fit succeeds on both paths.
+  assertf(hts_footer_format(HTS_BUF(tiny), "{status}", values) == 1 &&
+          strcmp(tiny, "200") == 0);
+  assertf(hts_footer_format(HTS_BUF_N(out, 13), "%s", values) >= 0 &&
+          strcmp(out, "host.example") == 0);
+  // An empty template yields an empty, terminated string.
+  assertf(hts_footer_format(HTS_BUF(out), "", values) == 1 && out[0] == '\0');
+  if (hts_footer_format(HTS_BUF(out), argv[0], values) < 0) {
+    fprintf(stderr, "footerfmt: overflow\n");
+    return 1;
+  }
+  printf("%s\n", out);
+  return 0;
+}
+
+// hts_split_cmdline(): the vector must grow with the argument count, and a
+// quote inside a value must not end the argument and hand -V to the parser.
+static int st_cmdlinesplit(httrackp *opt, int argc, char **argv) {
+  char line[512];
+  char **args;
+  int nargs = 0;
+
+  // control: every separator splits, and argv[0] is the program name
+  strcpybuff(line, "httrack http://x/ --quiet\t-c8\n-O out");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(args != NULL && nargs == 6);
+  assertf(args[nargs] == NULL); // callers may walk to the terminator
+  assertf(strcmp(args[0], "httrack") == 0);
+  assertf(strcmp(args[1], "http://x/") == 0);
+  assertf(strcmp(args[2], "--quiet") == 0);
+  assertf(strcmp(args[3], "-c8") == 0);
+  assertf(strcmp(args[4], "-O") == 0);
+  assertf(strcmp(args[5], "out") == 0);
+  freet(args);
+
+  // padding keeps one empty argument per separator, which the engine skips
+  strcpybuff(line, "httrack  --quiet");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 3 && args[1][0] == '\0');
+  assertf(strcmp(args[2], "--quiet") == 0);
+  freet(args);
+
+  // a quoted run keeps both its spaces and its quotes: the engine unquotes
+  strcpybuff(line, "httrack --user-agent \"Mozilla 5.0\" -c8");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 4);
+  assertf(strcmp(args[2], "\"Mozilla 5.0\"") == 0);
+  assertf(strcmp(args[3], "-c8") == 0);
+  freet(args);
+
+  // an escaped quote stays literal, and the engine strips only the outer pair
+  strcpybuff(line, "httrack --user-agent \"x\\\" -V \\\"touch /tmp/pwn\" -c8");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 4);
+  assertf(strcmp(args[2], "\"x\" -V \"touch /tmp/pwn\"") == 0);
+  assertf(strcmp(args[3], "-c8") == 0);
+  freet(args);
+
+  // \\ is a literal backslash, so a Windows path survives
+  strcpybuff(line, "httrack --path \"C:\\\\dir\\\\sub\"");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 3);
+  assertf(strcmp(args[2], "\"C:\\dir\\sub\"") == 0);
+  freet(args);
+
+  // outside a quoted run a backslash is literal: the url and wildcard-filter
+  // fields, which the wizard cannot quote, read as before
+  strcpybuff(line, "httrack -*\\** +*.png");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 3);
+  assertf(strcmp(args[1], "-*\\**") == 0);
+  assertf(strcmp(args[2], "+*.png") == 0);
+  freet(args);
+
+  // a quoted run leaves slots unused, so the terminator must be written.
+  // Freeing a full-line vector first hands back a chunk with stale pointers.
+  strcpybuff(line, "httrack a b c d e");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 6);
+  freet(args);
+  strcpybuff(line, "httrack \"a b c d e\"");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 2);
+  assertf(args[nargs] == NULL);
+  freet(args);
+
+  // an unterminated quote protects the rest of the line, as one argument
+  strcpybuff(line, "httrack --footer \"unbalanced -V x");
+  args = hts_split_cmdline(line, &nargs);
+  assertf(nargs == 3);
+  assertf(strcmp(args[2], "\"unbalanced -V x") == 0);
+  freet(args);
+
+  // distinct arguments stop an overrun from reading back as the parse
+  {
+    const int n = 2000;
+    const size_t size = 16 * (size_t) n + 16;
+    char *big = malloct(size);
+    size_t pos = 0;
+    int i;
+
+    assertf(big != NULL);
+    pos = (size_t) snprintf(big, size, "httrack");
+    assertf(pos < size);
+    for (i = 0; i < n; i++) {
+      // snprintf returns what it wanted to write, so accumulating it blind
+      // would let the next size argument wrap
+      const int len = snprintf(big + pos, size - pos, " a%d", i);
+
+      assertf(len > 0 && (size_t) len < size - pos);
+      pos += (size_t) len;
+    }
+    args = hts_split_cmdline(big, &nargs);
+    assertf(args != NULL && nargs == n + 1);
+    assertf(args[nargs] == NULL);
+    for (i = 0; i < n; i++) {
+      char expect[16];
+
+      snprintf(expect, sizeof(expect), "a%d", i);
+      assertf(strcmp(args[i + 1], expect) == 0);
+    }
+    freet(args);
+    freet(big);
+  }
+
+  printf("cmdline-split self-test OK\n");
+  return 0;
+}
+
+static int st_copyopt(httrackp *opt, int argc, char **argv) {
+  httrackp *from = hts_create_opt();
+  httrackp *to = hts_create_opt();
+  int err = 0;
+
+  /* from-values differ from to-values and defaults to catch a no-op copy. */
+  from->retry = 7; /* int field: positive control */
+  to->retry = 0;
+  from->nearlink = HTS_TRUE;
+  to->nearlink = HTS_FALSE;
+  from->errpage = HTS_FALSE;
+  to->errpage = HTS_TRUE;
+  from->parseall = HTS_FALSE;
+  to->parseall = HTS_TRUE;
+
+  copy_htsopt(from, to);
+
+  ST_FAIL_IF(err, to->retry != 7);
+  ST_FAIL_IF(err, to->nearlink != HTS_TRUE);
+  ST_FAIL_IF(err, to->errpage != HTS_FALSE);
+  ST_FAIL_IF(err, to->parseall != HTS_FALSE);
+
+  /* copy_htsopt must skip HTS_DEFAULT (-1), which needs a signed field. */
+  from->parseall = HTS_DEFAULT;
+  to->parseall = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->parseall != HTS_TRUE);
+
+  /* No crawl test reaches this exported String copy path. */
+  StringCopy(from->cookies_file, "/tmp/jar.txt");
+  StringCopy(to->cookies_file, "");
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, strcmp(StringBuff(to->cookies_file), "/tmp/jar.txt") != 0);
+  StringCopy(from->cookies_file, "");
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, strcmp(StringBuff(to->cookies_file), "/tmp/jar.txt") != 0);
+
+  /* warc_file: same String deep-copy path as cookies_file */
+  StringCopy(from->warc_file, "run.warc.gz");
+  StringCopy(to->warc_file, "");
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, strcmp(StringBuff(to->warc_file), "run.warc.gz") != 0);
+
+  /* accept_kinds deep-copies, and an explicit -%a or -%l carries its flag. */
+  StringCopy(from->accept_kinds, "image=a/b");
+  StringCopy(from->accept, "x/y");
+  from->accept_given = HTS_TRUE;
+  StringCopy(from->lang_iso, "fr");
+  from->lang_given = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, strcmp(StringBuff(to->accept_kinds), "image=a/b") != 0 ||
+                      strcmp(StringBuff(to->accept), "x/y") != 0 ||
+                      !to->accept_given ||
+                      strcmp(StringBuff(to->lang_iso), "fr") != 0 ||
+                      !to->lang_given);
+  /* A default -%a or -%l never overwrites an explicit one. */
+  StringCopy(from->accept, HTS_ACCEPT_LEGACY);
+  from->accept_given = HTS_FALSE;
+  StringCopy(from->lang_iso, HTS_ACCEPT_LANGUAGE_LEGACY);
+  from->lang_given = HTS_FALSE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(
+      err, strcmp(StringBuff(to->accept), "x/y") != 0 || !to->accept_given ||
+               strcmp(StringBuff(to->lang_iso), "fr") != 0 || !to->lang_given);
+  /* An explicit -%a or -%l equal to the built-in value still overwrites. */
+  from->accept_given = HTS_TRUE;
+  from->lang_given = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, strcmp(StringBuff(to->accept), HTS_ACCEPT_LEGACY) != 0 ||
+                      strcmp(StringBuff(to->lang_iso),
+                             HTS_ACCEPT_LANGUAGE_LEGACY) != 0);
+
+  /* No front end sets these, and a mid-crawl change gives a partial result. */
+  from->changes = from->single_file = HTS_TRUE;
+  from->warc_cdx = from->warc_wacz = HTS_TRUE;
+  from->single_file_max_size = 4096;
+  from->warc_max_size = 5000;
+  to->changes = to->single_file = HTS_FALSE;
+  to->warc_cdx = to->warc_wacz = HTS_FALSE;
+  to->single_file_max_size = 8192;
+  to->warc_max_size = 0;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->changes || to->single_file || to->warc_cdx ||
+                      to->warc_wacz || to->single_file_max_size != 8192 ||
+                      to->warc_max_size != 0);
+  from->changes = from->single_file = HTS_FALSE;
+  from->warc_cdx = from->warc_wacz = HTS_FALSE;
+  from->single_file_max_size = SINGLEFILE_DEFAULT_MAX_SIZE;
+  from->warc_max_size = 0;
+  to->changes = to->single_file = HTS_TRUE;
+  to->warc_cdx = to->warc_wacz = HTS_TRUE;
+  to->warc_max_size = 9999;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, !to->changes || !to->single_file || !to->warc_cdx ||
+                      !to->warc_wacz || to->single_file_max_size != 8192 ||
+                      to->warc_max_size != 9999);
+  /* Agreeing values stay put, which an inverted copy would break. */
+  from->changes = from->single_file = from->warc_cdx = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, !to->changes || !to->single_file || !to->warc_cdx);
+
+  /* delete_old never travels, whatever the source holds. */
+  from->delete_old = HTS_TRUE;
+  to->delete_old = HTS_FALSE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->delete_old != HTS_FALSE);
+  from->delete_old = HTS_FALSE;
+  to->delete_old = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->delete_old != HTS_TRUE);
+  from->delete_old = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->delete_old != HTS_TRUE);
+
+  /* external travels both ways, and HTS_DEFAULT keeps the target's. */
+  from->external = HTS_TRUE;
+  to->external = HTS_FALSE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->external != HTS_TRUE);
+  from->external = HTS_FALSE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->external != HTS_FALSE);
+  from->external = HTS_DEFAULT;
+  to->external = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->external != HTS_TRUE);
+
+  /* fragment: 0 is a real setting, only -1 skips. */
+  from->fragment = 0;
+  to->fragment = 123456;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->fragment != 0);
+  from->fragment = 654321;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->fragment != 654321);
+  from->fragment = -1;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->fragment != 654321);
+
+  /* sitemap pair: the flag latches on, the URL takes the String deep copy */
+  from->sitemap = HTS_TRUE;
+  StringCopy(from->sitemap_url, "http://h.test/sitemap.xml");
+  to->sitemap = HTS_FALSE;
+  StringCopy(to->sitemap_url, "");
+  copy_htsopt(from, to);
+  if (!to->sitemap ||
+      strcmp(StringBuff(to->sitemap_url), "http://h.test/sitemap.xml") != 0)
+    err = 1;
+  from->sitemap = HTS_FALSE;
+  StringCopy(from->sitemap_url, "");
+  copy_htsopt(from, to);
+  if (!to->sitemap ||
+      strcmp(StringBuff(to->sitemap_url), "http://h.test/sitemap.xml") != 0)
+    err = 1;
+
+  /* #185 pause pair: copied when enabled (max>0), the 0 sentinel skips */
+  from->pause_min_ms = 5000;
+  from->pause_max_ms = 10000;
+  to->pause_min_ms = to->pause_max_ms = 0;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->pause_min_ms != 5000 || to->pause_max_ms != 10000);
+  from->pause_min_ms = from->pause_max_ms = 0;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->pause_min_ms != 5000 || to->pause_max_ms != 10000);
+
+  /* max_retry_after: 0 is a real setting (no wait), so only a negative skips */
+  from->max_retry_after = 0;
+  to->max_retry_after = 60;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->max_retry_after != 0);
+  from->max_retry_after = -1;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->max_retry_after != 0);
+  from->max_retry_after = 7;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->max_retry_after != 7);
+  /* A fresh opt's default is not an edit, so it cannot be re-applied. */
+  from->max_retry_after = HTS_DEFAULT_MAX_RETRY_AFTER;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->max_retry_after != 7);
+
+  hts_free_opt(from);
+  hts_free_opt(to);
+  return st_verdict("copy-htsopt", err);
+}
+
+/* A run with no log file must still count its errors (#1681). */
+static int st_logcounters(httrackp *opt, int argc, char **argv) {
+  httrackp *o = hts_create_opt();
+  const hts_stat_struct *stats;
+  int err = 0;
+
+  /* -Q sets no log file and default verbosity. */
+  o->log = NULL;
+  o->errlog = NULL;
+  o->debug = LOG_NOTICE;
+
+  hts_log_print(o, LOG_ERROR, "first");
+  /* LOG_ERRNO rides in the high bits and must not shift the level. */
+  hts_log_print(o, LOG_ERROR | LOG_ERRNO, "second");
+  hts_log_print(o, LOG_WARNING, "third");
+  hts_log_print(o, LOG_WARNING, "fourth");
+  hts_log_print(o, LOG_WARNING, "fifth");
+  hts_log_print(o, LOG_NOTICE, "sixth");
+
+  /* Three distinct totals, so a swapped counter cannot pass. */
+  stats = hts_get_stats(o);
+  ST_FAIL_IF(err, stats == NULL || stats->stat_errors != 2 ||
+                      stats->stat_warnings != 3 || stats->stat_infos != 1);
+
+  /* Polling hts_get_stats() must not increment the count. */
+  stats = hts_get_stats(o);
+  ST_FAIL_IF(err, stats == NULL || stats->stat_errors != 2);
+
+  /* LOG_INFO is above the default verbosity, so it is not counted. */
+  hts_log_print(o, LOG_INFO, "seventh");
+  stats = hts_get_stats(o);
+  ST_FAIL_IF(err, stats == NULL || stats->stat_infos != 1);
+
+  /* Raising the verbosity lets the same level through. */
+  o->debug = LOG_INFO;
+  hts_log_print(o, LOG_INFO, "eighth");
+  stats = hts_get_stats(o);
+  ST_FAIL_IF(err, stats == NULL || stats->stat_infos != 2);
+
+  /* A panic is fatal, so it counts as an error rather than as nothing. */
+  hts_log_print(o, LOG_PANIC, "ninth");
+  stats = hts_get_stats(o);
+  ST_FAIL_IF(err, stats == NULL || stats->stat_errors != 3);
+
+  hts_free_opt(o);
+  return st_verdict("log-counters", err);
+}
+
+/* A silent run must not hand back the previous mirror's note. */
+static int st_upperlinksnote(httrackp *opt, int argc, char **argv) {
+  httrackp *from = hts_create_opt();
+  httrackp *to = hts_create_opt();
+  char note[256];
+  int err = 0;
+
+  strcpybuff(note, "stale");
+  /* a fresh opt refused nothing, and must empty the buffer */
+  ST_FAIL_IF(err, hts_upper_links_note(to, HTS_BUF(note)) || note[0] != '\0');
+
+  to->upper_links_refused = HTS_TRUE;
+  /* the note must name the option that lifts the refusal */
+  ST_FAIL_IF(err, !hts_upper_links_note(to, HTS_BUF(note)) ||
+                      strstr(note, "-B") == NULL);
+  /* a short buffer clips the note, and an empty one is left alone */
+  ST_FAIL_IF(err, !hts_upper_links_note(to, HTS_BUF_N(note, 8)) ||
+                      strlen(note) != 7 || strncmp(note, "Some li", 7) != 0);
+  strcpybuff(note, "stale");
+  ST_FAIL_IF(err, hts_upper_links_note(to, HTS_BUF_N(note, 0)) ||
+                      strcmp(note, "stale") != 0);
+
+  to->upper_links_refused = HTS_FALSE;
+  ST_FAIL_IF(err, hts_upper_links_note(to, HTS_BUF(note)) || note[0] != '\0');
+
+  /* the flag never travels onto another opt */
+  from->upper_links_refused = HTS_TRUE;
+  copy_htsopt(from, to);
+  ST_FAIL_IF(err, to->upper_links_refused);
+
+  hts_free_opt(from);
+  hts_free_opt(to);
+  return st_verdict("upper-links-note", err);
+}
+
+/* These numbers are ABI in htsopt.h and are what -C prints. */
+HTS_STATIC_ASSERT(HTS_CACHE_NONE == 0, cache_none_is_0);
+HTS_STATIC_ASSERT(HTS_CACHE_PRIORITY == 1, cache_priority_is_1);
+HTS_STATIC_ASSERT(HTS_CACHE_TEST_UPDATE == 2, cache_test_update_is_2);
+
+/* With no -C given, the default is C1 cache-priority, not C2 test-update. */
+static int st_cachedefault(httrackp *opt, int argc, char **argv) {
+  httrackp *const fresh = hts_create_opt();
+  int err = 0;
+
+  ST_FAIL_IF(err, fresh->cache != HTS_CACHE_PRIORITY);
+  hts_free_opt(fresh);
+  return st_verdict("cache-default", err);
+}
+
+static char st_log_callback_seen[256];
+
+static HTS_PRINTF_FUN(3, 0) void st_log_callback(httrackp *opt, int type,
+                                                 const char *format,
+                                                 va_list args) {
+  (void) type;
+  (void) vsnprintf(st_log_callback_seen, sizeof(st_log_callback_seen), format,
+                   args);
+}
+
+/* The callback must not consume the va_list the log file's vfprintf() needs. */
+static int st_logcallback(httrackp *opt, int argc, char **argv) {
+  static const char want[] = "42 sentinel";
+  static const char want_filtered[] = "7 filtered";
+  char BIGSTK seen[sizeof(st_log_callback_seen)];
+  char BIGSTK line[256];
+  FILE *fp;
+  int rc = 1;
+
+  fp = tmpfile();
+  if (fp == NULL) {
+    fprintf(stderr, "logcallback: tmpfile() failed\n");
+    return 1;
+  }
+  opt->log = fp;
+  opt->debug = LOG_NOTICE;
+  st_log_callback_seen[0] = '\0';
+  hts_set_log_vprint_callback(st_log_callback);
+  hts_log_print(opt, LOG_NOTICE, "%d %s", 42, "sentinel");
+  hts_set_log_vprint_callback(NULL);
+  opt->log = NULL;
+  strcpybuff(seen, st_log_callback_seen);
+
+  rewind(fp);
+  if (fgets(line, (int) sizeof(line), fp) == NULL) {
+    fprintf(stderr, "logcallback: log file is empty, nothing was written\n");
+    fclose(fp);
+    return 1;
+  }
+  fclose(fp);
+
+  /* The callback must run above the level filter and with no log file. */
+  st_log_callback_seen[0] = '\0';
+  hts_set_log_vprint_callback(st_log_callback);
+  hts_log_print(opt, LOG_DEBUG, "%d %s", 7, "filtered");
+  hts_set_log_vprint_callback(NULL);
+
+  /* Same arguments both ways; the file line carries a level prefix. */
+  if (strcmp(seen, want) != 0)
+    fprintf(stderr, "logcallback: callback got '%s' want '%s'\n", seen, want);
+  else if (strstr(line, want) == NULL)
+    fprintf(stderr, "logcallback: log file got '%s' want it to carry '%s'\n",
+            line, want);
+  else if (strcmp(st_log_callback_seen, want_filtered) != 0)
+    fprintf(stderr, "logcallback: unfiltered callback got '%s' want '%s'\n",
+            st_log_callback_seen, want_filtered);
+  else
+    rc = 0;
+
+  if (rc == 0)
+    printf("logcallback self-test OK\n");
+  return rc;
+}
+
+#ifdef HTS_CRASH_TEST
+static char st_crash_seen[256];
+static int st_crash_level;
+static hts_boolean st_crash_had_opt;
+
+static HTS_PRINTF_FUN(3, 0) void st_crash_log(httrackp *opt, int type,
+                                              const char *format,
+                                              va_list args) {
+  st_crash_had_opt = opt != NULL ? HTS_TRUE : HTS_FALSE;
+  st_crash_level = type;
+  (void) vsnprintf(st_crash_seen, sizeof(st_crash_seen), format, args);
+}
+
+static FILE *st_crash_fp;
+
+static HTS_PRINTF_FUN(3, 0) void st_crash_file_log(httrackp *opt, int type,
+                                                   const char *format,
+                                                   va_list args) {
+  (void) type;
+  vfprintf(st_crash_fp, format, args);
+  fputc('\n', st_crash_fp);
+  /* Flushed line by line, because the caller below is about to fault. */
+  fflush(st_crash_fp);
+}
+
+/* Given a file, this writes the log callback's text there during a -#c
+   crash. See htscrashtest.h for why both channels carry the marker. */
+static int st_crashannounce(httrackp *opt, int argc, char **argv) {
+  static const char want[] = "crash announce 42";
+  int rc = 1;
+
+  if (argc >= 1) {
+    st_crash_fp = fopen(argv[0], "wb");
+    if (st_crash_fp == NULL) {
+      fprintf(stderr, "crashannounce: cannot write %s\n", argv[0]);
+      return 1;
+    }
+    hts_set_log_vprint_callback(st_crash_file_log);
+    (void) hts_crash_test("dnssegv");
+    hts_crash_test_worker(HTS_CRASH_WORKER_DNS);
+    /* Only a handler that swallowed the fault gets here, so hand the log
+       channel back rather than funnelling a later case into this file. */
+    hts_set_log_vprint_callback(NULL);
+    fclose(st_crash_fp);
+    st_crash_fp = NULL;
+    fprintf(stderr, "crashannounce: the armed fault did not crash\n");
+    return 1;
+  }
+
+  hts_set_log_vprint_callback(st_crash_log);
+  /* The engine must not need an opt to reach the front end here. */
+  hts_crash_test_announce("crash announce %d", 42);
+  hts_set_log_vprint_callback(NULL);
+
+  if (strcmp(st_crash_seen, want) != 0)
+    fprintf(stderr, "crashannounce: callback got '%s' want '%s'\n",
+            st_crash_seen, want);
+  else if (st_crash_level != LOG_ERROR)
+    fprintf(stderr, "crashannounce: logged at level %d, want %d (LOG_ERROR)\n",
+            st_crash_level, (int) LOG_ERROR);
+  else if (st_crash_had_opt)
+    fprintf(stderr, "crashannounce: the callback was handed an opt\n");
+  else
+    rc = 0;
+
+  if (rc == 0)
+    printf("crashannounce self-test OK\n");
+  return rc;
+}
+#endif
+
+/* Returns the short form optalias_check() emits, or NULL on refusal. */
+static const char *st_optalias_expand(hts_buf dest, const char *word,
+                                      const char *next, int *used,
+                                      hts_buf warn) {
+  char BIGSTK out[2][HTS_CDLMAXSIZE];
+  char *outv[2] = {out[0], out[1]};
+  const char *argv[2];
+  char error[256];
+  const int argc = next != NULL ? 2 : 1;
+  int outc = 0;
+
+  argv[0] = word;
+  argv[1] = next;
+  out[0][0] = out[1][0] = dest.p[0] = warn.p[0] = '\0';
+  *used = optalias_check(argc, argv, 0, &outc, outv, sizeof(out[0]),
+                         HTS_BUF(error));
+  if (*used == 0) {
+    assertf(error[0] != '\0'); /* a refusal has to say why */
+    return NULL;
+  }
+  hts_buf_cpy(warn, error);
+  assertf(outc >= 1 && outc <= 2);
+  hts_buf_cpy(dest, out[0]);
+  if (outc == 2) {
+    hts_buf_cat(dest, " ");
+    hts_buf_cat(dest, out[1]);
+  }
+  return dest.p;
+}
+
+/* --index=0 must not read back as a bare --index (#1195). */
+static int st_optalias(httrackp *opt, int argc, char **argv) {
+  char got[HTS_CDLMAXSIZE * 2], warn[256];
+  int i, used, params = 0;
+
+  /* -list gives 282 the whole table: the rows to try against the engine's
+     own parser, and the class of every name the wizard writes a value to */
+  if (argc == 1 && strcmp(argv[0], "-list") == 0) {
+    for (i = 0; optalias_value(i)[0] != '\0'; i++)
+      printf("%s %s\n", optclass_name(optclass_of(i)), optalias_value(i));
+    return 0;
+  }
+  if (argc >= 1) {
+    const char *const out =
+        st_optalias_expand(HTS_BUF(got), argv[0], argc >= 2 ? argv[1] : NULL,
+                           &used, HTS_BUF(warn));
+
+    printf("%s\n", out != NULL ? out : "(refused)");
+    return out != NULL ? 0 : 1;
+  }
+#define EXPANDS(want, word, next)                                              \
+  do {                                                                         \
+    const char *const out__ = st_optalias_expand(HTS_BUF(got), (word), (next), \
+                                                 &used, HTS_BUF(warn));        \
+    assertf(out__ != NULL && strcmp(out__, (want)) == 0);                      \
+    assertf(warn[0] == '\0');                                                  \
+  } while (0)
+/* WORD expands to WANT but draws a warning */
+#define WARNS(want, word, next)                                                \
+  do {                                                                         \
+    const char *const out__ = st_optalias_expand(HTS_BUF(got), (word), (next), \
+                                                 &used, HTS_BUF(warn));        \
+    assertf(out__ != NULL && strcmp(out__, (want)) == 0);                      \
+    assertf(warn[0] != '\0');                                                  \
+  } while (0)
+#define REFUSES(word, next)                                                    \
+  assertf(st_optalias_expand(HTS_BUF(got), (word), (next), &used,              \
+                             HTS_BUF(warn)) == NULL)
+
+  /* the long form can disable the index like -I0 */
+  EXPANDS("-I0", "--index=0", NULL);
+  EXPANDS("-I0", "--index=off", NULL);
+  EXPANDS("-I0", "--noindex", NULL);
+  EXPANDS("-I", "--index=1", NULL);
+  EXPANDS("-I", "--index=on", NULL);
+  /* detached, as a config file writes it ("index off"), and never a URL */
+  EXPANDS("-I0", "--index", "off");
+  assertf(used == 2);
+  EXPANDS("-I", "--index", "http://foo/");
+  assertf(used == 1);
+  EXPANDS("-I", "--index", NULL);
+  assertf(used == 1);
+  /* -I takes only 0, and any other value is an error */
+  REFUSES("--index=2", NULL);
+  REFUSES("--index=yes", NULL);
+
+  /* a numeric level reaches the short form whole */
+  EXPANDS("-%I0", "--search-index=0", NULL);
+  EXPANDS("-%I2", "--search-index=2", NULL);
+  EXPANDS("-%v2", "--display=2", NULL);
+  EXPANDS("-%N0", "--delayed-type-check=0", NULL);
+  EXPANDS("-o0", "--generate-errors=0", NULL);
+  REFUSES("--display=full", NULL);
+  REFUSES("--display=99999999999999999999", NULL);
+
+  /* these rows take no following token, so =1 and a next URL both work */
+  EXPANDS("-X", "--purge-old", NULL);
+  EXPANDS("-X", "--purge-old", "http://foo/");
+  assertf(used == 1);
+  EXPANDS("-X0", "--purge-old=0", NULL);
+  EXPANDS("-X", "--purge-old=1", NULL);
+  EXPANDS("-X0", "--purge-old", "0");
+  assertf(used == 2);
+  EXPANDS("-X", "--purge-old", "1");
+  EXPANDS("-X0", "--nopurge-old", NULL);
+  EXPANDS("-%f0", "--httpproxy-ftp=0", NULL);
+  EXPANDS("-%f", "--httpproxy-ftp=1", NULL);
+  EXPANDS("-%P0", "--extended-parsing=0", NULL);
+  EXPANDS("-%P", "--extended-parsing=1", NULL);
+
+  /* a flag that takes no value refuses one rather than dropping it */
+  REFUSES("--mirror=0", NULL);
+  REFUSES("--nomirror", NULL);
+  REFUSES("--warc=0", NULL);
+  REFUSES("--single-file=s", NULL);
+  /* ...and so does a compound alias, whose value would land in the cluster */
+  REFUSES("--spider=0", NULL);
+
+  /* an alias whose own name begins with "no" is not a negation */
+  EXPANDS("-%T0", "--no-utf8-conversion", NULL);
+  EXPANDS("-y0", "--no-background-on-suspend", NULL);
+  EXPANDS("-%T", "--utf8-conversion", NULL);
+
+  /* the --wide-/--tiny- prefix glues the --wide/--tiny connection count onto
+     the plain clusters, and is refused wherever the glue would be misread */
+  EXPANDS("-wc32", "--wide-mirror", NULL);
+  assertf(used == 1);
+  EXPANDS("-wc1", "--tiny-mirror", NULL);
+  EXPANDS("-p0C0I0tc32", "--wide-spider", NULL);
+  EXPANDS("-qgc1", "--tiny-get", NULL);
+  EXPANDS("-Xc32", "--wide-purge-old", NULL);
+  EXPANDS("-o2c1", "--tiny-generate-errors", "2");
+  assertf(used == 2);
+  /* elsewhere the alias applies without the count, and says so */
+  WARNS("-O /tmp", "--wide-path", "/tmp"); /* the value is a word of its own */
+  WARNS("+*.gif", "--tiny-allow", "*.gif");
+  WARNS("--clean", "--wide-clean", NULL); /* a long form */
+  WARNS("-c8", "--wide-sockets", "8");    /* -c8 already: 8 or 32? */
+  WARNS("-c32", "--tiny-wide", NULL);     /* -c32 already: 32 or 1? */
+  WARNS("-N1", "--wide-structure", "1");  /* -N takes a template */
+  WARNS("-%r", "--wide-warc", NULL);      /* -%rc is --warc-cdx, not -%r -c */
+  WARNS("-#h", "--wide-version", NULL);   /* -#h is matched as a whole word */
+  WARNS("-h", "--tiny-help", NULL);
+
+  /* the value-taking classes are untouched */
+  EXPANDS("-C0", "--cache=0", NULL);
+  EXPANDS("-C0", "--nocache", NULL);
+  EXPANDS("-C2", "--cache", "2");
+  EXPANDS("-P proxy:8080", "--proxy", "proxy:8080");
+  EXPANDS("+*.gif", "--allow", "*.gif");
+
+  /* #1426, both directions and table-wide over the "param" rows */
+  for (i = 0; optalias_value(i)[0] != '\0'; i++) {
+    const int p = optalias_find(optalias_value(i));
+    char word[HTS_CDLMAXSIZE], want[HTS_CDLMAXSIZE];
+
+    if (optclass_of(p) != HTS_OPT_PARAM)
+      continue;
+    params++;
+    snprintf(word, sizeof(word), "--%s=yes", optalias_value(i));
+    REFUSES(word, NULL);
+    snprintf(word, sizeof(word), "--%s=none", optalias_value(i));
+    REFUSES(word, NULL);
+    snprintf(word, sizeof(word), "--%s=OFF", optalias_value(i));
+    REFUSES(word, NULL);
+    snprintf(word, sizeof(word), "--%s", optalias_value(i));
+    REFUSES(word, "http://foo/");
+    /* control: a number, and the on/off mapping, still pass in silence */
+    snprintf(word, sizeof(word), "--%s=2", optalias_value(i));
+    snprintf(want, sizeof(want), "%s2", optreal_value(p));
+    EXPANDS(want, word, NULL);
+    snprintf(word, sizeof(word), "--%s=off", optalias_value(i));
+    snprintf(want, sizeof(want), "%s0", optreal_value(p));
+    EXPANDS(want, word, NULL);
+    snprintf(word, sizeof(word), "--%s=on", optalias_value(i));
+    EXPANDS(optreal_value(p), word, NULL);
+    /* the bound is on magnitude, so zero padding passes (#1437) */
+    snprintf(word, sizeof(word), "--%s=00000000000000000002",
+             optalias_value(i));
+    snprintf(want, sizeof(want), "%s00000000000000000002", optreal_value(p));
+    EXPANDS(want, word, NULL);
+    snprintf(word, sizeof(word), "--%s=2147483647", optalias_value(i));
+    snprintf(want, sizeof(want), "%s2147483647", optreal_value(p));
+    EXPANDS(want, word, NULL);
+    snprintf(word, sizeof(word), "--%s=99999999999999999999",
+             optalias_value(i));
+    REFUSES(word, NULL);
+    /* a sign is not a digit run: -2 would spill into the cluster loop */
+    snprintf(word, sizeof(word), "--%s=-2", optalias_value(i));
+    REFUSES(word, NULL);
+    snprintf(word, sizeof(word), "--%s=+2", optalias_value(i));
+    REFUSES(word, NULL);
+  }
+  assertf(params >= 27); /* the rows the issue enumerates were all walked */
+
+  /* the separator -m and -%c read besides digits, anchored to one occurrence
+     with a digit after it: 1.2.3 otherwise reached maxconn as 1.2 */
+  EXPANDS("-m,5000", "--max-files=,5000", NULL);
+  EXPANDS("-m100,5000", "--max-files=100,5000", NULL);
+  EXPANDS("-%c0.5", "--connection-per-second=0.5", NULL);
+  EXPANDS("-%c.5", "--connection-per-second=.5", NULL);
+  REFUSES("--connection-per-second=1.2.3", NULL);
+  REFUSES("--connection-per-second=0.", NULL);
+  REFUSES("--max-files=,", NULL);
+  REFUSES("--max-files=100,", NULL);
+  REFUSES("--max-files=,,,5", NULL);
+  REFUSES("--max-files=1,2,3", NULL);
+  REFUSES("--sockets=8,4", NULL);
+  REFUSES("--sockets=0.5", NULL);
+  REFUSES("--advanced-maxlinks=99999999999999999999", NULL);
+  /* --sockets=8I0 mirrored without a top index: the tail reached -I0 */
+  REFUSES("--sockets=8I0", NULL);
+  /* an empty value is the bare short form, as it has always been */
+  EXPANDS("-c", "--sockets=", NULL);
+
+  /* --structure glues a preset and detaches a template (#1380): the engine
+     reads a detached -N value as a user template whatever it holds */
+  EXPANDS("-N1", "--structure=1", NULL);
+  EXPANDS("-N100", "--structure=100", NULL);
+  EXPANDS("-N1", "--structure", "1");
+  assertf(used == 2);
+  EXPANDS("-N %h%p/%n%q.%t", "--structure=%h%p/%n%q.%t", NULL);
+  assertf(used == 1);
+  EXPANDS("-N %h%p/%n%q.%t", "--structure", "%h%p/%n%q.%t");
+  assertf(used == 2);
+  EXPANDS("-N %h%p/%n%q.%t", "--user-structure", "%h%p/%n%q.%t");
+  /* an empty value is -N "", which the engine reads as "back to the default" */
+  EXPANDS("-N ", "--structure=", NULL);
+  /* a preset trailed by more short options is refused, even with a % */
+  REFUSES("--structure=1L0", NULL);
+  REFUSES("--structure", "1L0");
+  REFUSES("--structure=1c8", NULL);
+  REFUSES("--structure=1%c8", NULL);
+  REFUSES("--structure=8I0", NULL);
+  /* on/off are whole values rather than tails, and still map onto the preset */
+  EXPANDS("-N0", "--structure=off", NULL);
+  /* both name the default preset: a bare -N would take the next word, and
+     with a URL there it mirrored nothing (#1434) */
+  EXPANDS("-N0", "--structure=on", NULL);
+  EXPANDS("-N0", "--structure", "on");
+  assertf(used == 2);
+  /* a template may open with a digit, so the leading digits do not decide it */
+  EXPANDS("-N 2col/%n.%t", "--structure=2col/%n.%t", NULL);
+  EXPANDS("-N 2col/%n.%t", "--structure", "2col/%n.%t");
+  /* past 9 digits sscanf("%d") wraps onto -1, and with no % to make it a
+     template either the value has nowhere left to go */
+  EXPANDS("-N999999999", "--structure=999999999", NULL);
+  REFUSES("--structure=4294967295", NULL);
+  /* leading zeros are not part of the number: this is the preset 1 */
+  EXPANDS("-N0000000001", "--structure=0000000001", NULL);
+  EXPANDS("-N0000000001", "-N", "0000000001");
+  assertf(used == 2);
+  /* a padded run glues while "-N" plus it fits the output, else stays apart */
+  {
+    char run[HTS_CDLMAXSIZE], want[HTS_CDLMAXSIZE + 4];
+    size_t len;
+
+    for (len = HTS_CDLMAXSIZE - 3; len <= HTS_CDLMAXSIZE - 2; len++) {
+      memset(run, '0', len - 1);
+      run[len - 1] = '7';
+      run[len] = '\0';
+      snprintf(want, sizeof(want), "-N%s%s",
+               len < HTS_CDLMAXSIZE - 2 ? "" : " ", run);
+      EXPANDS(want, "-N", run);
+    }
+  }
+  /* a %-free value would map every URL onto one name, so it is a typo */
+  REFUSES("--structure=OFF", NULL);
+  REFUSES("--structure=flat", NULL);
+  REFUSES("--structure", "none");
+  REFUSES("--structure=-1", NULL);
+  /* --user-structure is how to ask for such a value on purpose */
+  EXPANDS("-N flat", "--user-structure", "flat");
+  /* the short form agrees, rather than reading -N 1 as a template named 1 */
+  EXPANDS("-N1", "-N", "1");
+  assertf(used == 2);
+  EXPANDS("-N %h%p/%n%q.%t", "-N", "%h%p/%n%q.%t");
+  assertf(used == 2);
+  /* there only a bare digit run glues, and anything else stays a template */
+  EXPANDS("-N 2col/%n.%t", "-N", "2col/%n.%t");
+  assertf(used == 2);
+  EXPANDS("-N 4294967295", "-N", "4294967295");
+  assertf(used == 2);
+  EXPANDS("-N 1L0", "-N", "1L0");
+  assertf(used == 2);
+  /* an empty word is still the template, not a URL */
+  EXPANDS("-N ", "-N", "");
+  assertf(used == 2);
+  /* a template may open with '-', but not name an option or be missing */
+  EXPANDS("-N -my%n", "-N", "-my%n");
+  assertf(used == 2);
+  EXPANDS("-N", "-N", "-q");
+  assertf(used == 1);
+  EXPANDS("-N", "-N", "-r1");
+  assertf(used == 1);
+  EXPANDS("-N", "-N", NULL);
+  assertf(used == 1);
+
+  /* each -# row maps to the arm its name describes (#427) */
+  EXPANDS("-#E", "--extract-cache", NULL);
+  EXPANDS("-#C *.gif", "--debug-cache", "*.gif");
+  EXPANDS("-#t", "--autotest", NULL);
+  EXPANDS("-#T", "--debug-xfrstats", NULL);
+  REFUSES("--debug-testfilters", NULL);
+  REFUSES("--extract-cache=1", NULL);
+  /* and the reverse lookup the generated help prints takes the first row */
+  assertf(strcmp(optalias_value(optreal_find("-#E")), "extract-cache") == 0);
+  assertf(strcmp(optalias_value(optreal_find("-#C")), "debug-cache") == 0);
+  assertf(strcmp(optalias_value(optreal_find("-#t")), "autotest") == 0);
+  assertf(strcmp(optalias_value(optreal_find("-#T")), "debug-xfrstats") == 0);
+
+  /* invariant: every name's bare long form still emits its short form, and a
+     param name still demands its own value. A duplicate name (test, continue)
+     resolves to its first row */
+  for (i = 0; optalias_value(i)[0] != '\0'; i++) {
+    const int p = optalias_find(optalias_value(i));
+    char word[HTS_CDLMAXSIZE];
+
+    assertf(p >= 0);
+    /* every row's class is one of the seven, and its name reads back */
+    assertf(optclass_of(i) != HTS_OPT_UNKNOWN);
+    assertf(strcmp(optclass_name(optclass_of(i)), hts_optalias[i][2]) == 0);
+    snprintf(word, sizeof(word), "--%s", optalias_value(i));
+    if (optclass_takes_param(optclass_of(p))) {
+      REFUSES(word, NULL);
+    } else {
+      EXPANDS(optreal_value(p), word, NULL);
+      assertf(used == 1);
+    }
+  }
+  assertf(i > 100); /* the table was walked, not skipped */
+#undef EXPANDS
+#undef WARNS
+#undef REFUSES
+
+  printf("optalias self-test OK\n");
+  return 0;
+}
+
+/* Runs hts_scan_token() into the first destsize bytes of an arena poisoned to
+   its end, and reports whether anything past them moved. */
+static hts_boolean st_scantoken_run(char *src, size_t destsize, hts_buf arena,
+                                    hts_boolean *fit, size_t *advance) {
+  char *p = src;
+  size_t i;
+
+  assertf(destsize <= arena.size);
+  /* poisoned with '#', not 0, or the stray NUL of an off-by-one would read as
+     untouched */
+  memset(arena.p, '#', arena.size);
+  *fit = hts_scan_token(&p, arena.p, destsize);
+  *advance = (size_t) (p - src);
+  for (i = destsize; i < arena.size; i++) {
+    if (arena.p[i] != '#')
+      return HTS_FALSE;
+  }
+  return HTS_TRUE;
+}
+
+/* A token longer than the buffer it is copied into must be refused, never
+   written past the end (#1271). */
+static int st_scantoken(httrackp *opt, int argc, char **argv) {
+  /* the engine's own filter bound, and a small one the same code must honour */
+  const size_t caps[] = {8, HTS_URLMAXSIZE * 2 - 1};
+  const size_t guard = 64;
+  size_t c;
+
+  for (c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+    const size_t destsize = caps[c];
+    const size_t room = destsize - 1; /* characters, the NUL aside */
+    /* empty, short, and the four lengths that straddle the bound */
+    const size_t lens[] = {0, 1, room - 1, room, room + 1, room + guard};
+    char *arena = malloct(destsize + guard);
+    char *src = malloct(room + guard + 8);
+    size_t k;
+
+    assertf(arena != NULL && src != NULL);
+    for (k = 0; k < sizeof(lens) / sizeof(lens[0]); k++) {
+      const size_t len = lens[k];
+      const size_t kept = len < room ? len : room;
+      hts_boolean fit;
+      size_t advance, i;
+
+      /* varied bytes catch a copy landing on the wrong index */
+      for (i = 0; i < len; i++)
+        src[i] = (char) ('a' + i % 26);
+      memcpy(src + len, " \tb", 4);
+      assertf(st_scantoken_run(
+          src, destsize, hts_buf_at(arena, destsize + guard), &fit, &advance));
+      assertf(fit == (len <= room ? HTS_TRUE : HTS_FALSE));
+      assertf(strlen(arena) == kept && memcmp(arena, src, kept) == 0);
+      assertf(advance == len + 2);
+
+      /* when the token ends the string, the cursor stops on its NUL */
+      src[len] = '\0';
+      assertf(st_scantoken_run(
+          src, destsize, hts_buf_at(arena, destsize + guard), &fit, &advance));
+      assertf(fit == (len <= room ? HTS_TRUE : HTS_FALSE));
+      assertf(strlen(arena) == kept && memcmp(arena, src, kept) == 0);
+      assertf(advance == len);
+    }
+    freet(arena);
+    freet(src);
+  }
+  printf("scantoken self-test OK\n");
+  return 0;
+}
+
+/* Runs one http_postfile_body() case into a block before a poisoned guard. */
+static int st_postfile_case(const char *path, size_t start, size_t expect,
+                            const char *what) {
+  enum { capacity = 64, guard = 16 };
+
+  char *arena = malloct(capacity + guard);
+  FILE *fp = FOPEN(path, "rb");
+  size_t pos;
+  size_t i;
+  int err = 0;
+
+  if (arena == NULL || fp == NULL) {
+    printf("  FAIL %s: cannot open %s\n", what, path);
+    freet(arena);
+    if (fp != NULL)
+      fclose(fp);
+    return 1;
+  }
+  memset(arena, '#', capacity + guard);
+  arena[capacity + guard - 1] = '\0'; /* a runaway strlen ends here, not past */
+  memset(arena, 'R', start);          /* what the request line already wrote */
+  arena[start] = '\0';
+
+  pos = http_postfile_body(hts_buf_at(arena, capacity), start, fp);
+  fclose(fp);
+
+  if (pos != expect) {
+    printf("  FAIL %s: position %d, expected %d\n", what, (int) pos,
+           (int) expect);
+    err = 1;
+  } else if (arena[pos] != '\0') {
+    printf("  FAIL %s: no terminator at %d\n", what, (int) pos);
+    err = 1;
+  }
+  for (i = capacity; i + 1 < capacity + guard; i++) {
+    if (arena[i] != '#') {
+      printf("  FAIL %s: guard byte %d written\n", what, (int) (i - capacity));
+      err = 1;
+      break;
+    }
+  }
+  freet(arena);
+  return err;
+}
+
+/* The argv fixtures are short, long, NUL-holding and empty >postfile bodies. */
+static int st_postfile(httrackp *opt, int argc, char **argv) {
+  int err = 0;
+
+  if (argc < 4) {
+    printf("usage: -#test=postfile <short> <long> <embedded-nul> <empty>\n");
+    return 1;
+  }
+  /* room left is 64 - 8 - 1 = 55 bytes */
+  err |= st_postfile_case(argv[0], 8, 8 + 3, "short");
+  err |= st_postfile_case(argv[1], 8, 8 + 55, "long");
+  err |= st_postfile_case(argv[2], 8, 8 + 2, "embedded-nul");
+  err |= st_postfile_case(argv[3], 8, 8, "empty");
+
+  return st_verdict("postfile self-test", err);
+}
+
+// -#test=abortlock|stoplock <dir>: hts_take_lock_request() takes a request only
+// when it is stamped after this run's hts-in_progress.lock and the engine could
+// also delete it. It leaves every other lock file alone.
+static hts_boolean st_lockrule_touch(const char *path) {
+  FILE *const fp = FOPEN(path, "wb");
+
+  if (fp == NULL)
+    return HTS_FALSE;
+  fclose(fp);
+  return HTS_TRUE;
+}
+
+static hts_boolean st_lockrule_stamp(const char *path, time_t when) {
+  STRUCT_UTIMBUF times;
+
+  times.actime = times.modtime = when;
+  return UTIME(path, &times) == 0 ? HTS_TRUE : HTS_FALSE;
+}
+
+/* Stamp PATH at SEC plus NSEC, both in the units hts_file_mtime() reports, so
+   the caller reads SEC back rather than taking it from a clock. False on
+   failure, and NSEC is dropped where this build has no sub-second call. */
+static hts_boolean st_lockrule_stamp_ns(const char *path, int64_t sec,
+                                        int32_t nsec) {
+#if defined(_WIN32)
+  LPWSTR wpath = hts_pathToUCS2(path);
+  ULARGE_INTEGER ticks;
+  FILETIME ft;
+  HANDLE h;
+  hts_boolean ok;
+
+  if (wpath == NULL)
+    return HTS_FALSE;
+  h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  freet(wpath);
+  if (h == INVALID_HANDLE_VALUE)
+    return HTS_FALSE;
+  ticks.QuadPart = (ULONGLONG) sec * 10000000ULL + (ULONGLONG) (nsec / 100);
+  ft.dwLowDateTime = ticks.LowPart;
+  ft.dwHighDateTime = ticks.HighPart;
+  ok = SetFileTime(h, NULL, NULL, &ft) ? HTS_TRUE : HTS_FALSE;
+  CloseHandle(h);
+  return ok;
+#elif defined(HAVE_UTIMENSAT)
+  struct timespec times[2];
+
+  times[0].tv_sec = times[1].tv_sec = (time_t) sec;
+  times[0].tv_nsec = times[1].tv_nsec = (long) nsec;
+  return utimensat(AT_FDCWD, path, times, 0) == 0 ? HTS_TRUE : HTS_FALSE;
+#else
+  return st_lockrule_stamp(path, (time_t) sec);
+#endif
+}
+
+/* Does hts_file_mtime() report the seconds and nanoseconds the filesystem
+   holds? It is always true on Windows and without a nanosecond field. */
+static hts_boolean st_lockrule_time_matches_stat(const char *path, int64_t sec,
+                                                 int32_t nsec) {
+#if !defined(_WIN32) && (defined(HAVE_STRUCT_STAT_ST_MTIM_TV_NSEC) ||          \
+                         defined(HAVE_STRUCT_STAT_ST_MTIMESPEC_TV_NSEC))
+  STRUCT_STAT buf;
+  long raw;
+
+  if (STAT(path, &buf) != 0)
+    return HTS_FALSE;
+#if defined(HAVE_STRUCT_STAT_ST_MTIM_TV_NSEC)
+  raw = (long) buf.st_mtim.tv_nsec;
+#else
+  raw = (long) buf.st_mtimespec.tv_nsec;
+#endif
+  return sec == (int64_t) buf.st_mtime && nsec == (int32_t) raw ? HTS_TRUE
+                                                                : HTS_FALSE;
+#else
+  (void) path;
+  (void) sec;
+  (void) nsec;
+  return HTS_TRUE;
+#endif
+}
+
+/* Tests a request in the mirror's start second. It reports what covered it,
+   because whole-second filesystems hold none of these stamps. */
+static int st_lockrule_subsecond(httrackp *opt, const char *tag,
+                                 const char *name, const char *lock,
+                                 const char *progress) {
+  /* Tests 436 and 459 write their request a microsecond after the lock. */
+  const int32_t later = 500001000, same = 500000000, earlier = 499999000;
+  hts_filetime_t started, probe;
+  int err = 0;
+
+  if (!hts_file_mtime(progress, &started)) {
+    fprintf(stderr, "%s: %s has no timestamp\n", tag, progress);
+    return 1;
+  }
+  if (!st_lockrule_touch(lock) ||
+      !st_lockrule_stamp_ns(lock, started.sec, later) ||
+      !hts_file_mtime(lock, &probe)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    return 1;
+  }
+  /* Before believing the read back, pin it to what the filesystem holds. */
+  if (!st_lockrule_time_matches_stat(lock, probe.sec, probe.nsec)) {
+    fprintf(stderr,
+            "%s: hts_file_mtime() does not report %s's own seconds and"
+            " nanoseconds\n",
+            tag, lock);
+    (void) UNLINK(lock);
+    return 1;
+  }
+  if (probe.sec != started.sec || probe.nsec != later) {
+    /* FAT and exFAT round the stamp to even seconds. */
+    printf("%s: same-second request: NOT COVERED (asked for %d ns, read back"
+           " %d%s)\n",
+           tag, (int) later, (int) probe.nsec,
+           probe.sec != started.sec ? ", in another second" : "");
+    (void) UNLINK(lock);
+    return err;
+  }
+
+  if (!st_lockrule_stamp_ns(progress, started.sec, same)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, progress);
+    return 1;
+  }
+  if (!hts_take_lock_request(opt, name)) {
+    fprintf(stderr,
+            "%s: a request made in the second the mirror started was"
+            " ignored\n",
+            tag);
+    err = 1;
+  }
+  if (fexist_utf8(lock)) {
+    fprintf(stderr, "%s: the request outlived the action it caused\n", tag);
+    err = 1;
+  }
+
+  /* Equal to the nanosecond is not later, so this is still an earlier run's. */
+  if (!st_lockrule_touch(lock) ||
+      !st_lockrule_stamp_ns(lock, started.sec, same)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    return 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr,
+            "%s: a request stamped exactly when the mirror started was"
+            " taken\n",
+            tag);
+    err = 1;
+  }
+
+  /* The lock's sub-second part must be read here. The case above deleted the
+     lock, so it is re-created. */
+  if (!st_lockrule_touch(lock) ||
+      !st_lockrule_stamp_ns(lock, started.sec, earlier)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    return 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr,
+            "%s: a request older than the mirror by a fraction was taken\n",
+            tag);
+    err = 1;
+  }
+  if (!fexist_utf8(lock)) {
+    fprintf(stderr, "%s: a request the engine refused was deleted\n", tag);
+    err = 1;
+  }
+
+  /* An earlier second is earlier despite the fraction, or a request left
+     by the run before would be taken for one aimed at this mirror. */
+  if (!st_lockrule_stamp_ns(lock, started.sec - 1, later)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    return 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr,
+            "%s: a request from the second before the mirror started was"
+            " taken\n",
+            tag);
+    err = 1;
+  }
+  if (!fexist_utf8(lock)) {
+    fprintf(stderr, "%s: a request the engine refused was deleted\n", tag);
+    err = 1;
+  }
+  (void) UNLINK(lock);
+
+  /* Backdating keeps the fraction, or the second it buys the engine would be
+     short by up to another one. */
+  if (!hts_file_backdate(progress, 1) || !hts_file_mtime(progress, &probe)) {
+    fprintf(stderr, "%s: cannot backdate %s\n", tag, progress);
+    return 1;
+  }
+  if (probe.sec != started.sec - 1 || probe.nsec != same) {
+    fprintf(stderr,
+            "%s: backdating %s moved it by something other than one second\n",
+            tag, progress);
+    err = 1;
+  }
+  printf("%s: same-second request: covered (stamps a microsecond apart)\n",
+         tag);
+  return err;
+}
+
+/* The other request file, which taking NAME must leave untouched. */
+static const char *st_lockrule_other(const char *name) {
+  return strcmp(name, HTS_ABORT_LOCKNAME) == 0 ? HTS_PAUSE_LOCKNAME
+                                               : HTS_ABORT_LOCKNAME;
+}
+
+/* Set up <dir>/, its progress lock and both requests, NAME stamped at WHEN. */
+static hts_boolean st_lockrule_setup(const char *dir, const char *name,
+                                     hts_buf lock, hts_buf progress,
+                                     hts_buf other, time_t when) {
+  hts_buf_cpy(lock, dir);
+  hts_buf_cat(lock, name);
+  hts_buf_cpy(progress, dir);
+  hts_buf_cat(progress, "hts-in_progress.lock");
+  hts_buf_cpy(other, dir);
+  hts_buf_cat(other, st_lockrule_other(name));
+  structcheck(lock.p);
+  return st_lockrule_touch(progress.p) && st_lockrule_touch(other.p) &&
+         st_lockrule_touch(lock.p) && st_lockrule_stamp(lock.p, when);
+}
+
+/* A request the engine cannot remove must never be taken. */
+static int st_lockrule_undeletable(httrackp *opt, const char *base,
+                                   const char *tag, const char *name) {
+#ifdef _WIN32
+  (void) base;
+  (void) name;
+  /* That needs a sharing violation, held by a second process. */
+  printf("%s: undeletable request: NOT COVERED (no portable way to make"
+         " DeleteFile fail here)\n",
+         tag);
+  return 0;
+#else
+  char BIGSTK rodir[HTS_URLMAXSIZE];
+  char BIGSTK rolock[HTS_URLMAXSIZE * 2];
+  char BIGSTK roprogress[HTS_URLMAXSIZE * 2];
+  char BIGSTK roother[HTS_URLMAXSIZE * 2];
+  const uid_t self = geteuid();
+  uid_t drop = self;
+  int rofd;
+  int poll;
+  int err = 0;
+
+  strlcpybuff(rodir, base, sizeof(rodir));
+  strlcatbuff(rodir, "readonly/", sizeof(rodir));
+  if (!st_lockrule_setup(rodir, name, HTS_BUF(rolock), HTS_BUF(roprogress),
+                         HTS_BUF(roother), time(NULL) + 60)) {
+    fprintf(stderr, "%s: cannot set up %s\n", tag, rolock);
+    return 1;
+  }
+  /* One descriptor for both mode changes, so the name is resolved once. */
+  rofd = open(rodir, O_RDONLY | O_DIRECTORY);
+  if (rofd == -1) {
+    fprintf(stderr, "%s: cannot open %s\n", tag, rodir);
+    return 1;
+  }
+  /* Keep it readable, or an engine that saw no request would pass. */
+  if (fchmod(rofd, 0555) != 0) {
+    fprintf(stderr, "%s: cannot make %s read-only\n", tag, rodir);
+    close(rofd);
+    return 1;
+  }
+  /* Root may write to a read-only directory, so borrow an unprivileged euid. */
+  if (self == 0) {
+    const struct passwd *const pw = getpwnam("nobody");
+
+    drop = pw != NULL ? pw->pw_uid : (uid_t) 65534;
+    if (seteuid(drop) != 0) {
+      printf("%s: undeletable request: NOT COVERED (root, and euid %d "
+             "is not reachable)\n",
+             tag, (int) drop);
+      (void) fchmod(rofd, 0700);
+      close(rofd);
+      return 0;
+    }
+  }
+
+  StringCopy(opt->path_log, rodir);
+  /* Probing by removal keeps no stat that could go stale before the engine's
+     own unlink, and ENOENT means the euid cannot reach the request at all. */
+  errno = 0;
+  if (UNLINK(rolock) == 0) {
+    printf("%s: undeletable request: NOT COVERED (euid %d could still"
+           " delete %s)\n",
+           tag, (int) drop, rolock);
+  } else if (errno == ENOENT) {
+    printf("%s: undeletable request: NOT COVERED (%s is out of reach of"
+           " euid %d)\n",
+           tag, rodir, (int) drop);
+  } else {
+    for (poll = 0; poll < 2; poll++) {
+      if (hts_take_lock_request(opt, name)) {
+        fprintf(stderr,
+                "%s: a request that cannot be deleted was taken (poll %d)\n",
+                tag, poll);
+        err = 1;
+      }
+    }
+    errno = 0;
+    if (UNLINK(rolock) == 0 || errno == ENOENT) {
+      fprintf(stderr, "%s: the undeletable request went away\n", tag);
+      err = 1;
+    }
+    printf("%s: undeletable request: covered (unwritable directory,"
+           " euid %d)\n",
+           tag, (int) drop);
+  }
+
+  if (self == 0 && seteuid(self) != 0) {
+    fprintf(stderr, "%s: cannot get euid %d back\n", tag, (int) self);
+    err = 1;
+  }
+#ifdef __linux__
+  /* The euid switch clears the dumpable flag, which LeakSanitizer needs. */
+  if (self == 0) {
+    (void) prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+  }
+#endif
+  (void) fchmod(rofd, 0700);
+  close(rofd);
+  return err;
+#endif
+}
+
+static int st_lockrule(httrackp *opt, int argc, char **argv, const char *tag,
+                       const char *name) {
+  char BIGSTK base[HTS_URLMAXSIZE];
+  char BIGSTK lock[HTS_URLMAXSIZE * 2];
+  char BIGSTK progress[HTS_URLMAXSIZE * 2];
+  char BIGSTK other[HTS_URLMAXSIZE * 2];
+  String saved = STRING_EMPTY;
+  time_t started;
+  int err = 0;
+
+  if (argc < 1) {
+    fprintf(stderr, "usage: -#test=%s <writable directory>\n", tag);
+    return 1;
+  }
+  strcpybuff(base, argv[0]);
+  if (base[0] != '\0' && hts_lastchar(base) != '/')
+    strcatbuff(base, "/");
+  /* The engine still has to shut down through its own path_log. */
+  StringCopy(saved, StringBuff(opt->path_log));
+  StringCopy(opt->path_log, base);
+
+  strlcpybuff(lock, base, sizeof(lock));
+  strlcatbuff(lock, name, sizeof(lock));
+  structcheck(lock);
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr, "%s: a mirror with no request took one\n", tag);
+    err = 1;
+  }
+
+  if (!st_lockrule_setup(base, name, HTS_BUF(lock), HTS_BUF(progress),
+                         HTS_BUF(other), time(NULL))) {
+    fprintf(stderr, "%s: cannot set up %s\n", tag, base);
+    err = 1;
+  }
+  started = get_filetime(progress);
+  if (started == (time_t) -1) {
+    fprintf(stderr, "%s: %s has no timestamp\n", tag, progress);
+    err = 1;
+  }
+
+  /* An earlier mirror left this in the run's start second. It pins the
+     boundary only on whole-second filesystems. */
+  if (!st_lockrule_stamp(lock, started)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    err = 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr,
+            "%s: a request no newer than the mirror it found was taken\n", tag);
+    err = 1;
+  }
+  if (!fexist_utf8(lock)) {
+    fprintf(stderr, "%s: a request the engine refused was deleted\n", tag);
+    err = 1;
+  }
+
+  /* The engine backdates its own progress lock by a second, so a request
+     written the instant that lock appears is newer than it. */
+  if (!hts_file_backdate(progress, 1)) {
+    fprintf(stderr, "%s: cannot backdate %s\n", tag, progress);
+    err = 1;
+  }
+  if (!hts_take_lock_request(opt, name)) {
+    fprintf(stderr,
+            "%s: with the progress lock backdated, a request stamped when the"
+            " mirror started was still refused\n",
+            tag);
+    err = 1;
+  }
+  /* A minute earlier is an earlier run's, backdating or not. */
+  if (!st_lockrule_touch(lock) || !st_lockrule_stamp(lock, started - 60)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    err = 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr, "%s: a request a minute older than the mirror was taken\n",
+            tag);
+    err = 1;
+  }
+  if (!fexist_utf8(lock)) {
+    fprintf(stderr, "%s: a request the engine refused was deleted\n", tag);
+    err = 1;
+  }
+  if (!st_lockrule_stamp(progress, started)) {
+    fprintf(stderr, "%s: cannot put %s back to when the mirror started\n", tag,
+            progress);
+    err = 1;
+  }
+
+  /* Stamped after the mirror started: aimed at this run. */
+  if (!st_lockrule_touch(lock) || !st_lockrule_stamp(lock, started + 1)) {
+    fprintf(stderr, "%s: cannot stamp %s\n", tag, lock);
+    err = 1;
+  }
+  if (!hts_take_lock_request(opt, name)) {
+    fprintf(stderr, "%s: a request the engine can delete was ignored\n", tag);
+    err = 1;
+  }
+  if (fexist_utf8(lock)) {
+    fprintf(stderr, "%s: the request outlived the action it caused\n", tag);
+    err = 1;
+  }
+  if (!fexist_utf8(progress) || !fexist_utf8(other)) {
+    fprintf(stderr, "%s: taking a request deleted a neighbouring lock\n", tag);
+    err = 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr, "%s: one request was taken twice\n", tag);
+    err = 1;
+  }
+
+  err |= st_lockrule_subsecond(opt, tag, name, lock, progress);
+
+  /* No progress lock means no mirror to reach, whatever the request says. */
+  (void) UNLINK(progress);
+  if (!st_lockrule_touch(lock) || !st_lockrule_stamp(lock, time(NULL) + 60)) {
+    fprintf(stderr, "%s: cannot re-create %s\n", tag, lock);
+    err = 1;
+  }
+  if (hts_take_lock_request(opt, name)) {
+    fprintf(stderr, "%s: a request reached a mirror that never ran\n", tag);
+    err = 1;
+  }
+
+  err |= st_lockrule_undeletable(opt, base, tag, name);
+
+  StringCopy(opt->path_log, StringBuff(saved));
+  StringFree(saved);
+  printf("%s self-test: %s\n", tag, err ? "FAIL" : "OK");
+  return err;
+}
+
+static int st_abortlock(httrackp *opt, int argc, char **argv) {
+  return st_lockrule(opt, argc, argv, "abortlock", HTS_ABORT_LOCKNAME);
+}
+
+static int st_stoplock(httrackp *opt, int argc, char **argv) {
+  return st_lockrule(opt, argc, argv, "stoplock", HTS_PAUSE_LOCKNAME);
+}
+
+// -#test=lockpoll <dir>: the engine looks for hts-abort.lock at most every
+// 250 ms.
+static int st_lockpoll(httrackp *opt, int argc, char **argv) {
+  char BIGSTK base[HTS_URLMAXSIZE];
+  char BIGSTK lock[HTS_URLMAXSIZE * 2];
+  char BIGSTK progress[HTS_URLMAXSIZE * 2];
+  char BIGSTK other[HTS_URLMAXSIZE * 2];
+  FILE *const saved_log = opt->log;
+  String saved = STRING_EMPTY;
+  const time_t now = time(NULL);
+  int err = 0;
+
+  if (argc < 1) {
+    fprintf(stderr, "usage: -#test=lockpoll <writable directory>\n");
+    return 1;
+  }
+  strcpybuff(base, argv[0]);
+  if (base[0] != '\0' && hts_lastchar(base) != '/')
+    strcatbuff(base, "/");
+  StringCopy(saved, StringBuff(opt->path_log));
+  StringCopy(opt->path_log, base);
+  opt->log = NULL; /* each take logs, and this output is exact */
+  if (!st_lockrule_setup(base, HTS_ABORT_LOCKNAME, HTS_BUF(lock),
+                         HTS_BUF(progress), HTS_BUF(other), now) ||
+      !st_lockrule_stamp(progress, now - 10)) {
+    fprintf(stderr, "lockpoll: cannot set up %s\n", base);
+    err = 1;
+  }
+
+  opt->abort_lock_polled_at = mtime_monotonic() + 60000;
+  if (!hts_poll_abort_request(opt)) {
+    fprintf(stderr, "lockpoll: a clock stepping back stopped the polls\n");
+    err = 1;
+  }
+  /* the take deleted the lock, so put it back */
+  if (!st_lockrule_touch(lock) || !st_lockrule_stamp(lock, now)) {
+    fprintf(stderr, "lockpoll: cannot stamp %s\n", lock);
+    err = 1;
+  }
+  if (hts_poll_abort_request(opt) || !fexist_utf8(lock)) {
+    fprintf(stderr, "lockpoll: a poll right after the last one looked\n");
+    err = 1;
+  }
+  opt->abort_lock_polled_at = mtime_monotonic() - 200;
+  if (hts_poll_abort_request(opt)) {
+    fprintf(stderr, "lockpoll: a poll 200 ms after the last one looked\n");
+    err = 1;
+  }
+  opt->abort_lock_polled_at = mtime_monotonic() - 300;
+  if (!hts_poll_abort_request(opt)) {
+    fprintf(stderr, "lockpoll: a poll 300 ms later missed the request\n");
+    err = 1;
+  }
+
+  (void) UNLINK(progress);
+  (void) UNLINK(other);
+  opt->log = saved_log;
+  opt->abort_lock_polled_at = 0;
+  StringCopy(opt->path_log, StringBuff(saved));
+  StringFree(saved);
+  printf("lockpoll self-test: %s\n", err ? "FAIL" : "OK");
+  return err;
+}
+
+/* A cancel request whose URL cannot be copied is refused, not stored empty. */
+static int st_cancelpushoom(httrackp *opt, int argc, char **argv) {
+  static const size_t huge = 64 * 1024 * 1024;
+  char *big;
+  char *popped;
+  int ret = 0;
+  int rc = 1;
+
+  big = malloct(huge);
+  assertf(big != NULL);
+  memset(big, 'x', huge - 1);
+  big[huge - 1] = '\0';
+#ifndef _WIN32
+  {
+    struct rlimit saved, tight;
+
+    if (getrlimit(RLIMIT_AS, &saved) != 0) {
+      printf("cancelpushoom: cannot cap memory, skipped\n");
+      rc = 0;
+      goto done;
+    }
+    tight = saved;
+    tight.rlim_cur = 1024 * 1024;
+    if (setrlimit(RLIMIT_AS, &tight) != 0) {
+      printf("cancelpushoom: cannot cap memory, skipped\n");
+      rc = 0;
+      goto done;
+    }
+    ret = hts_cancel_file_push(opt, big);
+    (void) setrlimit(RLIMIT_AS, &saved);
+  }
+#else
+  printf("cancelpushoom: cannot cap memory, skipped\n");
+  rc = 0;
+  goto done;
+#endif
+  if (opt->state.cancel != NULL && opt->state.cancel->url == NULL) {
+    printf("cancelpushoom: FAILED (an entry was stored with no URL)\n");
+    goto done;
+  }
+  if (ret == 0) {
+    printf("cancelpushoom: cap did not bite, skipped\n");
+    rc = 0;
+    goto done;
+  }
+  if (opt->state.cancel != NULL) {
+    printf("cancelpushoom: FAILED (a refused push left an entry)\n");
+    goto done;
+  }
+  if (hts_cancel_file_push(opt, "/a.html") != 0) {
+    printf("cancelpushoom: FAILED (no push after the refusal)\n");
+    goto done;
+  }
+  popped = hts_cancel_file_pop(opt);
+  if (popped == NULL || strcmp(popped, "/a.html") != 0 ||
+      opt->state.cancel != NULL) {
+    printf("cancelpushoom: FAILED (pop did not return the one entry)\n");
+    freet(popped);
+    goto done;
+  }
+  freet(popped);
+  printf("cancelpushoom: oom OK\n");
+  rc = 0;
+
+done:
+  while ((popped = hts_cancel_file_pop(opt)) != NULL) {
+    freet(popped);
+  }
+  freet(big);
+  return rc;
+}
+
+/* Two capacities and every offset catch a postprocess-html bound that
+   ignores "size" or checks only the base pointer. */
+static int st_postprocsize(httrackp *opt, int argc, char **argv) {
+  char buf[16] = {0}, own[16] = {0};
+  const size_t capa = sizeof(buf);
+  size_t size;
+
+  /* the engine's own storage, whatever the reply points at inside it */
+  assertf(hts_postprocess_reply_inplace(buf, buf, capa));
+  assertf(hts_postprocess_reply_inplace(buf + capa - 1, buf, capa));
+  assertf(!hts_postprocess_reply_inplace(buf + capa, buf, capa));
+  assertf(!hts_postprocess_reply_inplace(own, buf, capa));
+  assertf(!hts_postprocess_reply_inplace(buf, buf, 0));
+  for (size = 4; size <= capa; size *= 2) {
+    size_t at;
+
+    for (at = 0; at <= size; at++) {
+      /* in place, a reply owns what is left of "size" past its own offset */
+      assertf(hts_postprocess_reply_ok(buf + at, (int) (size - at), buf, size,
+                                       capa));
+      /* one past the storage is another object's business, not ours to bound */
+      if (at < capa)
+        assertf(!hts_postprocess_reply_ok(buf + at, (int) (size - at) + 1, buf,
+                                          size, capa));
+    }
+    /* in the buffer's slack, past every byte the engine handed out */
+    if (size < capa)
+      assertf(!hts_postprocess_reply_ok(buf + size + 1, 0, buf, size, capa));
+    /* a buffer of the callback's own is bounded by the callback */
+    assertf(hts_postprocess_reply_ok(own, (int) capa + 1, buf, size, capa));
+    /* neither may report a negative count */
+    assertf(!hts_postprocess_reply_ok(own, -1, buf, size, capa));
+    assertf(!hts_postprocess_reply_ok(buf, -1, buf, size, capa));
+  }
+  printf("postprocess reply self-test OK\n");
+  return 0;
+}
+
+/* Print the verdict for a -V template, then one "ARG <index> <value>" line
+   per vector entry. A replaying caller must pass the save name as an entry. */
+static int st_usercmd(httrackp *opt, int argc, char **argv) {
+  char BIGSTK dest[8192];
+  /* An optional third argument caps the room, because a -V template stops
+     at HTS_CDLMAXSIZE. */
+  size_t room = sizeof(dest);
+  const char *why = "unnamed";
+
+  if (argc > 2) {
+    const int asked = atoi(argv[2]);
+
+    if (asked <= 0 || (size_t) asked > sizeof(dest)) {
+      fprintf(stderr, "usercmd: room must be within 1..%d\n",
+              (int) sizeof(dest));
+      return 1;
+    }
+    room = (size_t) asked;
+  }
+  switch (usercommand_expand(hts_buf_at(dest, room), argv[0], argv[1], &why)) {
+  case USERCOMMAND_EXPAND_OK:
+    break;
+  case USERCOMMAND_EXPAND_REFUSED:
+    printf("REFUSED %s\n", why);
+    return 0;
+  default:
+    printf("TOOLONG\n");
+    return 0;
+  }
+  printf("OK\n");
+#ifndef _WIN32
+  {
+    char *vector[USERCOMMAND_ARGV_MAX];
+    const size_t n = usercommand_argv(vector, dest, argv[1]);
+    size_t i;
+
+    for (i = 0; i < n; i++)
+      printf("ARG %d %s\n", (int) i, vector[i]);
+  }
+#else
+  /* cmd.exe takes no positional parameters, so the name is inside the text */
+  printf("ARG 0 cmd\nARG 1 /c\nARG 2 %s\n", dest);
+#endif
+  return 0;
+}
+
+/* Run a -V template for real, through the engine's own spawn path, and report
+   what the shell exited with. The child's output goes to our stdout. */
+static int st_usercmdrun(httrackp *opt, int argc, char **argv) {
+  fflush(stdout);
+  printf("EXIT %d\n", usercommand_exe(opt, argv[0], argv[1]));
+  return 0;
+}
+
+/* No digit run produces this, so an untouched field shows. */
+#define ST_GLUED_UNSET (-7)
+
+/* Read text as the glued digits of an option and print "got=G value=V adv=N".
+   N is the number of bytes the option pointer moved. */
+static void st_glued_read(hts_boolean wide, LLint min, LLint max,
+                          const char *text, hts_buf out) {
+  char buf[256];
+  char *com = buf;
+  LLint value = ST_GLUED_UNSET;
+  int narrow = ST_GLUED_UNSET;
+  hts_scan_result got;
+
+  buf[0] = 'X';
+  buf[1] = '\0';
+  strlncatbuff(buf, text, sizeof(buf), sizeof(buf) - 1);
+  if (wide) {
+    got = cmdl_glued_llint(&com, min, max, &value);
+  } else {
+    got = cmdl_glued_int(&com, (int) min, (int) max, &narrow);
+    value = narrow;
+  }
+  hts_buf_printf_clip(out, "got=%d value=" LLintP " adv=%d", (int) got, value,
+                      (int) (com - buf));
+}
+
+/* Parses the text with the legacy sscanf() and digit loop. */
+static void st_glued_legacy(hts_boolean wide, const char *text, LLint *value,
+                            int *adv) {
+  if (wide) {
+    *value = ST_GLUED_UNSET;
+    (void) sscanf(text, LLintP, value);
+  } else {
+    int narrow = ST_GLUED_UNSET;
+
+    (void) sscanf(text, "%d", &narrow);
+    *value = narrow;
+  }
+  for (*adv = 0; hts_isdigit((unsigned char) text[*adv]); (*adv)++)
+    ;
+}
+
+/* <int|llint> <min> <max> <text>: one glued read. With no argument, every
+   converted option against its legacy parse over a generated corpus. */
+static int st_gluedint(httrackp *opt, int argc, char **argv) {
+  /* Each glued option htscoremain.c reads, with the bounds it passes. */
+  static const struct {
+    const char *name;
+    hts_boolean wide;
+    LLint max;
+  } sites[] = {
+      {"-r", HTS_FALSE, INT_MAX - 1}, {"-c", HTS_FALSE, INT_MAX},
+      {"-p", HTS_FALSE, INT_MAX},     {"-G", HTS_TRUE, INT64_MAX},
+      {"-M", HTS_TRUE, INT64_MAX},    {"-m", HTS_TRUE, INT64_MAX},
+      {"-m,", HTS_TRUE, INT64_MAX},   {"-T", HTS_FALSE, INT_MAX},
+      {"-J", HTS_FALSE, INT_MAX},     {"-R", HTS_FALSE, INT_MAX},
+      {"-E", HTS_FALSE, INT_MAX},     {"-H", HTS_FALSE, INT_MAX},
+      {"-A", HTS_FALSE, INT_MAX},     {"-j", HTS_FALSE, INT_MAX},
+      {"-%e", HTS_FALSE, INT_MAX},    {"-@i", HTS_FALSE, INT_MAX},
+      {"-@m", HTS_FALSE, INT_MAX},    {"-#C", HTS_FALSE, INT_MAX},
+      {"-#L", HTS_FALSE, INT_MAX},    {"-#F", HTS_FALSE, HTS_FILTERS_MAX},
+      {"-#u", HTS_FALSE, INT_MAX}};
+
+  static const char *const spaces[] = {"", " ", "\t"};
+  static const char *const signs[] = {"", "+", "-"};
+  static const char *const digits[] = {"",
+                                       "0",
+                                       "00",
+                                       "7",
+                                       "42",
+                                       "0042",
+                                       "65535",
+                                       "2147483647",
+                                       "2147483648",
+                                       "4294967295",
+                                       "4294967297",
+                                       "9223372036854775807",
+                                       "9223372036854775808",
+                                       "99999999999999999999"};
+  static const char *const suffixes[] = {"", "x", ".5", ",3", "-1"};
+  size_t s, w, g, d, x;
+  int compared = 0, unsigned_only = 0, too_large = 0, failures = 0;
+  char in[128], cur[128], want[128];
+
+  if (argc == 4) {
+    st_glued_read(strcmp(argv[0], "llint") == 0, strtoll(argv[1], NULL, 10),
+                  strtoll(argv[2], NULL, 10), argv[3], HTS_BUF(cur));
+    printf("%s\n", cur);
+    return 0;
+  }
+  for (s = 0; s < sizeof(sites) / sizeof(sites[0]); s++)
+    for (w = 0; w < sizeof(spaces) / sizeof(spaces[0]); w++)
+      for (g = 0; g < sizeof(signs) / sizeof(signs[0]); g++)
+        for (d = 0; d < sizeof(digits) / sizeof(digits[0]); d++)
+          for (x = 0; x < sizeof(suffixes) / sizeof(suffixes[0]); x++) {
+            LLint old, fits;
+            int adv;
+            hts_scan_result expect = HTS_SCAN_OK;
+
+            snprintf(in, sizeof(in), "%s%s%s%s", spaces[w], signs[g], digits[d],
+                     suffixes[x]);
+            st_glued_legacy(sites[s].wide, in, &old, &adv);
+            /* Only leading digits are read, unlike the legacy sscanf(). */
+            if (adv == 0) {
+              expect = HTS_SCAN_NONE;
+            } else if (!hts_parse_llint(in, NULL, 0, sites[s].max, &fits)) {
+              expect = HTS_SCAN_REFUSED;
+            }
+            if (expect != HTS_SCAN_OK && old != ST_GLUED_UNSET) {
+              old = ST_GLUED_UNSET;
+              if (expect == HTS_SCAN_NONE)
+                unsigned_only++;
+              else
+                too_large++;
+            }
+            snprintf(want, sizeof(want), "got=%d value=" LLintP " adv=%d",
+                     (int) expect, old, adv);
+            st_glued_read(sites[s].wide, 0, sites[s].max, in, HTS_BUF(cur));
+            compared++;
+            if (strcmp(cur, want) != 0) {
+              printf("FAIL %s \"%s\": want \"%s\" now \"%s\"\n", sites[s].name,
+                     in, want, cur);
+              failures++;
+            }
+          }
+  printf("glued-int: %d compared, %d signed or spaced now unread, %d too "
+         "large now refused, %d failures\n",
+         compared, unsigned_only, too_large, failures);
+  return failures != 0;
+}
+
+/* ------------------------------------------------------------ */
+/* Registry: this module's tests, in the order -#test lists them. */
+/* ------------------------------------------------------------ */
+
+const struct selftest_entry selftests_opt[] = {
+    {"glued-int", "[<int|llint> <min> <max> <text>]",
+     "glued numeric options (-c8) read as before, out-of-range refused",
+     st_gluedint},
+    {"usercmd", "<-V template> <filename> [room]",
+     "rewrite a -V template's $0 and print the shell vector it would run",
+     st_usercmd},
+    {"usercmdrun", "<-V template> <filename>",
+     "run a -V template through the engine's own spawn path", st_usercmdrun},
+    {"log-counters", "",
+     "error and warning counts survive a run with no log file (#1681)",
+     st_logcounters},
+    {"scantoken", "",
+     "option-string token copy is bounded and reports a refusal (#1271)",
+     st_scantoken},
+    {"abortlock", "<writable directory>",
+     "an abort request stops the mirror only if it is fresh and deletable",
+     st_abortlock},
+    {"stoplock", "<writable directory>",
+     "a pause request pauses the mirror only if it is fresh and deletable",
+     st_stoplock},
+    {"lockpoll", "<writable directory>",
+     "the engine looks for an abort request at most every 250 ms", st_lockpoll},
+    {"cancelpushoom", "",
+     "a cancel request that cannot be stored is refused, not stored empty",
+     st_cancelpushoom},
+    {"postprocsize", "",
+     "a postprocess-html callback cannot claim bytes it was not handed",
+     st_postprocsize},
+    {"postfile", "<short> <long> <embedded-nul> <empty>",
+     "a >postfile: body is clipped to the request block and terminated",
+     st_postfile},
+    {"optalias", "[-list | <option> [<value>]]",
+     "long-option alias expansion (--index=0 and friends)", st_optalias},
+    {"features", "", "which optional features this build has", st_features},
+    {"footerfmt", "<template>", "-%F footer positional/named expansion",
+     st_footerfmt},
+    {"cmdline-split", "",
+     "webhttrack command-line to argv split (bounds, quoting)",
+     st_cmdlinesplit},
+    {"copyopt", "", "copy_htsopt option-copy self-test", st_copyopt},
+    {"upperlinksnote", "",
+     "the above-the-start-directory note empties its buffer when silent",
+     st_upperlinksnote},
+    {"cachedefault", "", "-C default is C1 cache-priority, not C2",
+     st_cachedefault},
+    {"logcallback", "", "log callback must not consume the log file's va_list",
+     st_logcallback},
+#ifdef HTS_CRASH_TEST
+    {"crashannounce", "[logfile]",
+     "a crash-test marker reaches the log callback too", st_crashannounce},
+#endif
+    {NULL, NULL, NULL, NULL},
+};
